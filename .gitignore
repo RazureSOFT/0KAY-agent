@@ -49,3 +49,38 @@ nul
 
 # Local scratch: measurement scripts and probes, never part of the tree.
 .run/
+
+# One-off output of the demo/diagram tooling, per task id.
+#
+# `agent_<YYYYMMDD-HHMM>.<demo.html|diagram.mmd|plan.md>` — a new triple per run,
+# none of it reviewed, all of it reproducible. Matched by stem rather than by
+# `*.md` / `*.html`: this repository tracks 24 real documents (README, skills/*,
+# the per-package READMEs) and a blanket glob would make a new one permanently
+# un-addable, which fails as "git says untracked and adding does nothing".
+/agent_20*.demo.html
+/agent_20*.diagram.mmd
+/agent_20*.plan.md
+
+# Ad-hoc architecture and flow diagrams drawn for a single answer.
+/*-flow.html
+/*-flow.svg
+/*-map.html
+/*-map.svg
+/*-arch.html
+/*-arch.svg
+/*-architecture.html
+/*-architecture.svg
+/*arch-user-*.html
+/*arch-user-*.svg
+/diagram.html
+/diagram.svg
+/diagrams/
+
+# A one-off research write-up kept local, like /razureink-osint-report.md's peers.
+/razureink-osint-report.md
+
+
+# One-off generator for a single session's evidence board. Its input
+# (razureink-osint-report.md) is itself ignored above, so it would be a script
+# that reads a file the repository does not have.
+/scripts/make_evidence_diagram.py
