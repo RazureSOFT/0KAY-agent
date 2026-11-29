@@ -94,8 +94,8 @@ async function realTarget(target: string): Promise<string> {
   }
 }
 
-export async function checkReadable(target: string): Promise<SecretCheck> {
-  const real = await realTarget(path.resolve(target));
+export async function checkReadable(target: string, realpath?: (p: string) => Promise<string>): Promise<SecretCheck> {
+  const real = await (realpath ? realpath(path.resolve(target)).catch(() => path.resolve(target)) : realTarget(path.resolve(target)));
   const normalized = real.replace(/\\/g, '/');
   for (const dir of coreDataDirs()) {
     const rel = path.relative(dir, real);
@@ -118,8 +118,8 @@ export async function checkReadable(target: string): Promise<SecretCheck> {
 }
 
 /** Throwing form, for the tool bodies that already return failure(error). */
-export async function assertReadable(target: string): Promise<void> {
-  const check = await checkReadable(target);
+export async function assertReadable(target: string, realpath?: (p: string) => Promise<string>): Promise<void> {
+  const check = await checkReadable(target, realpath);
   if (check.blocked) throw new Error(`read refused: ${check.reason} (${target})`);
 }
 
@@ -128,10 +128,10 @@ export async function assertReadable(target: string): Promise<void> {
  * directory returns its entries. Only the credential directories are hidden;
  * hiding everything would break ordinary navigation.
  */
-export async function filterListing(dir: string, names: string[]): Promise<string[]> {
+export async function filterListing(dir: string, names: string[], realpath?: (p: string) => Promise<string>): Promise<string[]> {
   const kept: string[] = [];
   for (const name of names) {
-    const check = await checkReadable(path.join(dir, name));
+    const check = await checkReadable(path.join(dir, name), realpath);
     if (!check.blocked) kept.push(name);
   }
   return kept;

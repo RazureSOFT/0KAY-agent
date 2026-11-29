@@ -105,6 +105,22 @@ export interface ToolContext {
    * what "no review configured" looks like.
    */
   options?: Record<string, string>;
+  /**
+   * The filesystem this task reads and writes through.
+   *
+   * Absent means the local disk, which is what every existing caller and test
+   * gets; the seam exists so a remote or sandboxed provider can be swapped in
+   * without touching `read`/`write`/`edit`/`glob`/`grep`.
+   */
+  filesystem?: import('../capability/fs.js').FileSystem;
+  /**
+   * The shell this task runs commands through.
+   *
+   * Absent means the local shell. A provider that does not execute returns
+   * `executed: false`, and `bash` reports that as `simulated` — see
+   * `capability/shell.ts` for why the flag exists rather than a silent no-op.
+   */
+  shell?: import('../capability/shell.js').Shell;
 }
 
 export abstract class Tool {

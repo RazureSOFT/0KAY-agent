@@ -130,6 +130,27 @@ export class QualityGate {
   }
 
   /**
+   * Replace the ledger with a person's version of it.
+   *
+   * Distinct from `updateIntents`: that one merges what the model sent, this one
+   * replaces the list outright because a human is editing rows directly. The
+   * score is still derived from the rows afterwards — see `IntentLedger.replace`.
+   */
+  setIntents(intents: Array<Record<string, any>>, approach?: string, input?: { taskId: string; sessionId: string }): { derived: number; problems: string[]; ok: boolean } {
+    const check = this.intents.replace(intents, approach);
+    if (input && this.events) {
+      this.events.emit({
+        type: 'intent.updated',
+        taskId: input.taskId,
+        sessionId: input.sessionId,
+        at: Date.now(),
+        data: { ...this.intents.serialize(), check: check.problems, editedBy: 'user' },
+      });
+    }
+    return { derived: check.derived, problems: check.problems, ok: check.ok };
+  }
+
+  /**
    * The gate proper. Returns the payload to hand back as the tool's response.
    */
   async evaluate(input: GateInput, llm: LlmCaller): Promise<GateOutcome> {
@@ -139,6 +160,24 @@ export class QualityGate {
     const planRequired = this.settings.requirePlan && input.delivery.mutations > 0;
     const check = this.intents.check(input.completionRate, { requiresPlan: planRequired, approach: input.approach });
     const intent = this.intents.serialize();
+
+    // The turn declares itself.
+    //
+    // An empty ledger plus no written file is the model saying "this was a reply, not a
+    // delivery" — and it is the only party that has read the request, so it is the right party
+    // to say so. Holding a gate over that costs a review call to confirm there was nothing to
+    // check; refusing it (which is what "no intents recorded" used to do) is worse, because it
+    // rejects a good answer for not having written a plan for it.
+    const answeredDirectly = intent.intents.length === 0 && input.delivery.mutations === 0;
+    if (answeredDirectly) {
+      return {
+        pass: true,
+        exhausted: false,
+        rejectCount: this.rejectCount,
+        intent,
+        payload: { status: 'success', source: 'no-work', completion_rate: '100%' },
+      };
+    }
 
     // A 100% claim with open intents never reaches the reviewer: the ledger is
     // cheaper and more reliable than a second opinion on the agent's arithmetic.
@@ -247,7 +286,11 @@ export class QualityGate {
     if (this.settings.mode === 'off') return '';
     return [
       'Completion gate (enforced, not advisory):',
-      '- Record what the user asked for with the intent tool: one entry per request, each with id, description, method, and status. Update it when the list or the status changes.',
+      // The exemption has to name the shapes. "You decide" was read as "a query is work worth
+      // tracking", and a one-shot balance lookup came back with a two-entry ledger the user then
+      // had to look at. One step is not a list.
+      '- A simple request needs NO intent ledger. Do not call `intent` when the whole delivery is one of: an answer or explanation, a chat reply, one lookup or API call, one command, or one file read. Just do it and answer — there is nothing to track.',
+      '- Work with parts does need a ledger: several files, a change plus its verification, or steps that must happen in order. One entry per thing the user asked for, with id, description, method and status. Update it when the list or a status changes, and mark an entry done only with its evidence.',
       ...(this.settings.requirePlan
         ? ['- Plan before code. Every intent needs a method (the file, the approach, the command) and the ledger needs an approach line before a change can be claimed as done. A task that writes files without a written plan is rejected by the ledger, not reviewed.']
         : []),

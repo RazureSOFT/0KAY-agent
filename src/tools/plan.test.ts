@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { PlanTool, planFor, clearPlan, diagramFor } from './plan.js'
+import { PlanTool, planFor, clearPlan, diagramFor, planProjectName, planTimestampForTest } from './plan.js'
 import type { ToolContext } from './types.js'
 
 // The plan tool is the handoff between "we agreed on a plan" and "now execute
@@ -198,4 +198,51 @@ test('the diagram chains the steps in order', () => {
   const diagram = diagramFor(doc)
   assert.match(diagram, /s1 --> s2/)
   assert.match(diagram, /s2\["2\. second"\]/)
+})
+
+// --- the file the Build button lives on -------------------------------------
+
+test('the tool is write_plan, because the plan is a file', () => {
+  assert.equal(tool.name, 'write_plan')
+})
+
+test('the plan lands at the workspace root as <project>_<timestamp>.plan.md', async () => {
+  const fs = await import('fs/promises')
+  const os = await import('os')
+  const path = await import('path')
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'plan-name-'))
+  const project = path.basename(dir)
+  try {
+    clearPlan('file1')
+    const result = await tool.execute({ markdown: FULL_PLAN }, { cwd: dir, taskId: 'file1', sessionId: 's', agentType: 'general' } as ToolContext)
+    assert.equal(result.success, true, result.error)
+    const file = String(result.data.file || '')
+    assert.ok(file, 'the plan must be written so the file manager can offer Build on it')
+    const base = path.basename(file)
+    // The project half is escaped because a temp folder name can carry regex
+    // metacharacters; an unescaped one would make this assertion match nothing.
+    const escaped = project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    assert.match(base, new RegExp(`^${escaped}_\\d{8}-\\d{4}\\.plan\\.md$`), base)
+    // At the root, not hidden in a dot-directory: a plan nobody can see in the
+    // tree is a plan nobody can build from.
+    assert.equal(path.dirname(file), dir)
+    assert.equal(planFor('file1')?.file, file)
+    assert.equal(planFor('file1')?.project, project)
+    const written = await fs.readFile(file, 'utf8')
+    assert.match(written, /Add provider kinds/)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the timestamp is minute-resolution local time, not a slug of the title', () => {
+  // The old scheme named the file after the title, so two plans with the same
+  // title overwrote each other. This pins the shape the Build button matches on.
+  assert.match(planTimestampForTest(0), /^\d{8}-\d{4}$/)
+})
+
+test('a project name is taken from the folder, not from the plan title', () => {
+  assert.equal(planProjectName('/home/me/0kay-agent/billing'), 'billing')
+  assert.equal(planProjectName('D:\\work\\My Proj'), 'My-Proj')
+  assert.equal(planProjectName(''), 'project')
 })

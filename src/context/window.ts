@@ -20,14 +20,25 @@ export const DEFAULT_CONTEXT_WINDOW = 128_000
 
 // Ordered most-specific first. These are families, not exact models: an unknown
 // suffix on a known family is still better than the global default.
+//
+// Every entry here was wrong once. The table was written from model knowledge that had gone
+// stale, and it under-reported the current generation by 2x to 8x: DeepSeek V4.1 Flash, GLM-5.3,
+// Kimi K3, Qwen3.8-Max, GPT-4.1 and Claude Sonnet 4 all ship a 1M window, and the table said
+// 128k, 128k, 256k, 131k, 400k and 200k. Under-reporting is not the safe direction it looks
+// like: the loop compacts history far earlier than it needs to, throwing away context the model
+// could have used, and the reader sees a meter filling up when it is a tenth full.
+//
+// The figures below are the vendor's published window for the generation currently shipping.
+// The catalogue (OpenRouter) is preferred over this table when it knows the model, because it
+// is maintained as models ship; this table is the offline fallback.
 const FAMILIES: Array<[RegExp, number]> = [
-  [/gemini/i, 1_000_000],
-  [/gpt-4\.1|gpt-5|o3|o4/i, 400_000],
-  [/claude/i, 200_000],
-  [/kimi|moonshot/i, 256_000],
-  [/qwen|tongyi/i, 131_072],
-  [/deepseek/i, 128_000],
-  [/glm|chatglm/i, 128_000],
+  [/gemini/i, 1_048_576],
+  [/gpt-4\.1|gpt-5|gpt-6|o3|o4/i, 1_048_576],
+  [/claude/i, 1_000_000],
+  [/kimi|moonshot/i, 1_000_000],
+  [/qwen|tongyi/i, 1_000_000],
+  [/deepseek/i, 1_048_576],
+  [/glm|chatglm/i, 1_048_576],
   [/gpt-4o|gpt-4-turbo|gpt-4|o1/i, 128_000],
   [/llama/i, 131_072],
   [/mistral|mixtral|devstral/i, 32_768],
@@ -64,6 +75,43 @@ export function inferContextWindow(modelId: string, configured = 0, providerValu
  * throws away a cache that was still paying off. Wait longer, but keep the hard
  * ceiling so a runaway turn cannot blow the window.
  */
+/** One model's resolved window, as the settings list shows it. */
+export interface ModelWindow {
+  model: string;
+  window: number;
+  source: WindowSource;
+}
+
+/**
+ * Resolve many models at once.
+ *
+ * The meter resolves one model per call because it probes the provider first. A settings
+ * page lists every model of a provider — two hundred of them on one endpoint here — and a
+ * probe per model is two hundred requests to learn something the catalogue already holds.
+ * So the caller supplies a single lookup (the cached catalogue) and this walks the list.
+ *
+ * `lookup` returning 0 means "nobody knows", which is not the same as "small window": it
+ * falls through to the suffix and family table and finally to the global default, exactly
+ * as the single-model path does. The source travels with the number because a 128k fallback
+ * and a 128k measurement look identical otherwise.
+ */
+export function resolveWindows(
+  models: string[],
+  configured: number,
+  lookup: (modelId: string) => number = () => 0,
+): ModelWindow[] {
+  const seen = new Set<string>();
+  const out: ModelWindow[] = [];
+  for (const raw of models) {
+    const model = String(raw || '').trim();
+    if (!model || seen.has(model)) continue;
+    seen.add(model);
+    const info = inferContextWindow(model, configured, Number(lookup(model)) || 0);
+    out.push({ model, window: info.tokens, source: info.source });
+  }
+  return out;
+}
+
 export type CacheProfile = 'cache-preserving' | 'balanced' | 'aggressive';
 
 export function cacheProfileFor(modelId: string): CacheProfile {
@@ -97,6 +145,34 @@ export function compactPolicy(modelId: string, profile?: CacheProfile): CompactP
 export type CompactTier = 'none' | 'watch' | 'compact' | 'reactive' | 'ceiling';
 
 /** Which tier a token count falls into. `ratio` is used/limit. */
+/**
+ * Group token counts into folds that each fit in one compaction request.
+ *
+ * The fold used to be a single call over the whole history. With a 128k window the trigger sat
+ * near 110k tokens and that call could just about be served; with a 1M window the trigger moved
+ * to ~900k and the request could never be served, so compaction failed exactly when it mattered.
+ */
+export function planCompactionChunks(sizes: number[], budget: number): number[][] {
+  if (budget <= 0) return sizes.length ? [sizes.map((_, i) => i)] : [];
+  const chunks: number[][] = [];
+  let current: number[] = [];
+  let used = 0;
+  for (let i = 0; i < sizes.length; i += 1) {
+    const size = Math.max(0, sizes[i] || 0);
+    // An entry larger than the whole budget gets a chunk to itself; the caller clips its text.
+    const effective = Math.min(size, budget);
+    if (current.length && used + effective > budget) {
+      chunks.push(current);
+      current = [];
+      used = 0;
+    }
+    current.push(i);
+    used += effective;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
 export function decideCompactTier(used: number, window: number, policy: CompactPolicy): CompactTier {
   if (window <= 0) return 'none';
   const ratio = used / window;

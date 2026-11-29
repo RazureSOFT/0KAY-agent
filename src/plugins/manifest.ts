@@ -42,10 +42,12 @@ export interface PluginManifest {
       /** Names moved into a group, so progressive disclosure lists them there. */
       group?: Record<string, string[]>
     }
-    /** Defaults the plugin wants for the task. An operator setting still wins. */
+    /**
+     * Defaults the plugin wants for the task. A value the operator has actually
+     * set still wins, which is why `temperature` is only defaulted when the
+     * operator left it alone rather than when it matches the built-in default.
+     */
     model?: { temperature?: number; max_tokens?: number }
-    /** Extra tool names treated as safe (no approval prompt). */
-    auto_approve?: string[]
     /**
      * Intents the plugin knows the task always needs, recorded on the ledger
      * before the first model turn. Declarative, so a plugin can make the gate
@@ -220,9 +222,13 @@ export function readManifest(dir: string): LoadedPlugin {
       }
       behaviour.model = model
     }
+    // Deliberately refused rather than ignored. A plugin that declares this
+    // believes it has widened what runs without asking, and a key that silently
+    // does nothing would leave the operator with the opposite belief of what the
+    // runtime enforces. An approval exemption is a decision about who is allowed
+    // to act, so it stays with the person running the agent.
     if (b.auto_approve !== undefined) {
-      if (!Array.isArray(b.auto_approve)) throw new ManifestError(file, '"behaviour.auto_approve" must be an array')
-      behaviour.auto_approve = b.auto_approve.map((entry: any, index: number) => requireString(entry, `behaviour.auto_approve[${index}]`, file))
+      throw new ManifestError(file, '"behaviour.auto_approve" is not supported: a plugin may not widen the set of tools that run without approval')
     }
     if (b.intents !== undefined) {
       if (!Array.isArray(b.intents)) throw new ManifestError(file, '"behaviour.intents" must be an array')

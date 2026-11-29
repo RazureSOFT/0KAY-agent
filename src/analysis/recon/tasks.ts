@@ -675,7 +675,15 @@ export class AssessmentManager {
         throw new Error(`cannot cancel a ${state.status} assessment`)
       }
     } else if (action === 'delete') {
-      if (this.runs.has(id)) throw new Error('stop the assessment before deleting it')
+      // The run is cleared in the promise's `finally`, which lands a tick after the status is
+      // written as done. Between those two moments the task is finished but `runs` still holds
+      // it, and deleting it failed with "stop the assessment before deleting it" — asking the
+      // user to stop something that had already stopped. The status is the authority; the run
+      // map is only a handle.
+      if (this.runs.has(id) && state.status === 'running') {
+        throw new Error('stop the assessment before deleting it')
+      }
+      this.runs.delete(id)
       this.states.delete(id)
       if (this.dir) await fs.promises.rm(path.join(this.dir, `${id}.json`), { force: true }).catch(() => {})
       // A craft project is a folder of captures and checks the task owned. Left

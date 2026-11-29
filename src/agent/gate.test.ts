@@ -232,3 +232,80 @@ test('the directive tells the model about the plan rule only when it is on', () 
   assert.match(on, /Plan before code/);
   assert.doesNotMatch(off, /Plan before code/);
 });
+
+test('the directive exempts the simple shapes explicitly instead of leaving it to judgement', () => {
+  // "You decide whether a ledger is needed" was in here and a one-shot balance query still came
+  // back with a two-entry ledger. The exemption has to name what counts as simple.
+  const text = new QualityGate({ settings: { mode: 'full' } }).directive();
+  assert.match(text, /simple request needs NO intent ledger/);
+  for (const shape of ['an answer', 'one lookup or API call', 'one command', 'one file read']) {
+    assert.ok(text.includes(shape), `the exemption should name "${shape}"`);
+  }
+  assert.match(text, /Work with parts does need a ledger/);
+});
+
+test('a human rewrite replaces the list instead of merging into it', () => {
+  const ledger = new IntentLedger();
+  ledger.update([
+    { id: 'i1', description: 'a wrong row the reviewer invented', status: 'blocked' },
+    { id: 'i2', description: 'the real ask', status: 'pending' },
+  ]);
+  ledger.replace([{ id: 'u1', description: 'the real ask', status: 'done', evidence: 'src/x.ts:1' }]);
+  assert.equal(ledger.current.intents.length, 1, 'the invented row is gone, not merged');
+  assert.equal(ledger.current.intents[0].source, 'user');
+});
+
+test('an edit cannot buy a percentage the remaining rows do not support', () => {
+  const ledger = new IntentLedger();
+  ledger.update([{ id: 'i1', description: 'a', status: 'done', evidence: 'file' }]);
+  assert.equal(ledger.current.completionRate, 100);
+  ledger.replace([]);
+  assert.equal(ledger.current.completionRate, 0, 'removing every row leaves 0%, not the old score');
+});
+
+test('the score after a rewrite follows the statuses that were sent', () => {
+  const ledger = new IntentLedger();
+  const check = ledger.replace([
+    { id: 'u1', description: 'a', status: 'done', evidence: 'file' },
+    { id: 'u2', description: 'b', status: 'blocked' },
+  ]);
+  assert.equal(check.derived, 50);
+  assert.equal(ledger.current.completionRate, 50);
+});
+
+test('rows without an id or with a duplicate id are still addressable', () => {
+  const ledger = new IntentLedger();
+  ledger.replace([
+    { description: 'no id at all' },
+    { id: 'dup', description: 'first' },
+    { id: 'dup', description: 'second' },
+  ]);
+  const ids = ledger.current.intents.map((intent) => intent.id);
+  assert.equal(ids.length, 3);
+  assert.equal(new Set(ids).size, 3, 'duplicate ids would make the next save ambiguous');
+});
+
+test('an unknown status becomes pending and a blank description is dropped', () => {
+  const ledger = new IntentLedger();
+  ledger.replace([
+    { id: 'u1', description: 'kept', status: 'finished' },
+    { id: 'u2', description: '   ' },
+  ]);
+  assert.equal(ledger.current.intents.length, 1);
+  assert.equal(ledger.current.intents[0].status, 'pending');
+});
+
+test('leaving the approach out keeps it; sending a blank one clears it', () => {
+  const ledger = new IntentLedger();
+  ledger.update([{ id: 'i1', description: 'a' }], 'edit the page, then typecheck');
+  ledger.replace([{ id: 'u1', description: 'a' }]);
+  assert.equal(ledger.current.approach, 'edit the page, then typecheck');
+  ledger.replace([{ id: 'u1', description: 'a' }], '');
+  assert.equal(ledger.current.approach, '');
+});
+
+test('the gate reports a user edit as such', () => {
+  const gate = new QualityGate({ settings: { mode: 'full' } });
+  gate.setIntents([{ id: 'u1', description: 'login form', status: 'done', evidence: 'src/x.ts:1' }]);
+  assert.equal(gate.ledger.current.intents[0].source, 'user');
+});

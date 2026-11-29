@@ -217,21 +217,42 @@ function layoutLayered(nodes: Array<DiagramNode & { id: string }>, edges: Diagra
   const placed: Placed[] = [];
   const GAP = direction === 'TB' ? 80 : 70;
   const RANK_GAP = direction === 'TB' ? 96 : 200;
+  // A layer was laid out as one unbounded run, so a flat graph — 25 assets with no edges
+  // between them, which is what an asset inventory produces — came out 10464px wide in a
+  // single row. Nothing could be read without scrolling sideways for ten thousand pixels.
+  //
+  // Layers are wrapped into rows instead: at most MAX_PER_ROW nodes across before starting a
+  // new row, and the row height is accounted for in the rank spacing so the next layer clears
+  // it. A graph that fits stays one row wide, exactly as before.
+  const MAX_PER_ROW = direction === 'TB' ? 5 : 6;
+  const rowDepth = new Map<number, number>();
   let cross = 0;
   layers.forEach((layer, layerIndex) => {
+    const rowOffset = rowDepth.get(layerIndex - 1) || 0;
     let along = 0;
-    for (const id of layer.nodes) {
+    let row = 0;
+    let rowHeight = 0;
+    layer.nodes.forEach((id, indexInLayer) => {
+      if (indexInLayer > 0 && indexInLayer % MAX_PER_ROW === 0) {
+        // Next row within the same layer: reset the cross axis and push the rank axis.
+        cross = Math.max(cross, along);
+        along = 0;
+        row += 1;
+      }
       const node = nodesById.get(id)!;
       const width = Math.max(120, textWidth(node.label, 14) + 40);
       const height = node.note ? 56 : 44;
+      rowHeight = Math.max(rowHeight, height);
       const shape = node.shape || 'rounded';
-      const x = direction === 'TB' ? along + width / 2 : layerIndex * RANK_GAP + width / 2;
-      const y = direction === 'TB' ? layerIndex * RANK_GAP + height / 2 : along + height / 2;
+      const rankPos = layerIndex * RANK_GAP + rowOffset + row * (rowHeight + GAP);
+      const x = direction === 'TB' ? along + width / 2 : rankPos + width / 2;
+      const y = direction === 'TB' ? rankPos + height / 2 : along + height / 2;
       placed.push({ id, label: node.label, shape, x, y, width, height, group: node.group, note: node.note });
       posInLayer.set(id, along + width / 2);
       along += (direction === 'TB' ? width : height) + GAP;
-    }
+    });
     cross = Math.max(cross, along);
+    rowDepth.set(layerIndex, rowOffset + row * (rowHeight + GAP));
   });
   const pad = 60;
   const byId = new Map(placed.map((p) => [p.id, p]));
@@ -496,8 +517,12 @@ export class DiagramTool extends Tool {
       'kinds: mindmap (radial), flowchart, tree, sequence, architecture.',
       'Provide nodes [{id,label,shape,group,note}] and edges [{from,to,label,dashed}],',
       'OR an outline (indented text / markdown headings) that is turned into a graph.',
-      'Writes a self-contained SVG and a zoomable HTML viewer under `out` (default the task workdir),',
-      'and returns the SVG inline plus Mermaid source. Use group to color/label clusters (architecture).',
+      'Writes a self-contained SVG and a zoomable HTML viewer under `out` (default the task workdir).',
+      'SVG is the only format to put in a reply: it renders inline in the transcript. Do not paste',
+      'Mermaid, PlantUML, Graphviz or ASCII art instead — the reader would get a code block to',
+      'decode rather than a picture, and the chat renderer draws SVG only. Mermaid comes back in the',
+      'result for pasting into another tool (GitHub, Notion); it is not a substitute here.',
+      'Use group to color/label clusters (architecture).',
     ].join('\n');
   }
   get parameters(): Record<string, any> {
@@ -557,6 +582,11 @@ export class DiagramTool extends Tool {
         edges: (spec.edges || []).length || undefined,
         width, height,
         files: [svgPath, htmlPath],
+        // Ready to paste. Writing "the diagram is at <path>" makes the reader open a file to
+        // see the thing the reply is about; this line renders it in place. The path is given
+        // with forward slashes because a backslash in a markdown link target is an escape and
+        // the image silently disappears.
+        embed: `![${spec.title || spec.kind}](${svgPath.split(path.sep).join('/')})`,
         mermaid,
         ...(args.inline === false ? {} : { svg }),
       });

@@ -29,7 +29,7 @@ export class ArchitectureTool extends Tool {
   get name(): string { return 'architecture'; }
 
   get description(): string {
-    return 'Map the architecture of a workspace: which modules exist, which depend on which, and what changed since the last map was saved. Derives the structure from the code itself, so it reports what is there rather than what the code is supposed to look like. Actions: scan (derive, optional drift against the saved map), draw (derive and write an SVG/mermaid/HTML diagram), save (store the map so the next scan can report drift), diff (what changed since the saved map). Use this when asked about the structure of a codebase, how parts relate, or what a change did to the shape of the project.';
+    return 'Map the architecture of a workspace: which modules exist, which depend on which, and what changed since the last map was saved. Derives the structure from the code itself, so it reports what is there rather than what the code is supposed to look like. Actions: scan (derive, optional drift against the saved map), draw (derive and write an SVG diagram; SVG is the format to embed in a reply, since it is the only one the chat renders inline), save (store the map so the next scan can report drift), diff (what changed since the saved map). Use this when asked about the structure of a codebase, how parts relate, or what a change did to the shape of the project.';
   }
 
   get parameters(): Record<string, any> {
@@ -41,7 +41,7 @@ export class ArchitectureTool extends Tool {
         path: { type: 'string', description: 'Workspace root; defaults to the task working directory.' },
         kind: { type: 'string', enum: ['architecture', 'mindmap', 'flowchart'], description: 'Diagram kind for draw; default architecture.' },
         theme: { type: 'string', enum: ['light', 'dark'], description: 'Diagram theme; default light.' },
-        format: { type: 'string', enum: ['svg', 'mermaid', 'html'], description: 'Output format for draw; default svg.' },
+        format: { type: 'string', enum: ['svg', 'mermaid', 'html'], description: 'Output format for draw; default svg. Use svg when the diagram goes into a reply — it is the only format the chat renders inline. mermaid is for pasting into another tool, not for showing the user here.' },
         maxModules: { type: 'integer', minimum: 4, maximum: 60, description: 'Keep the busiest N modules; default 24. Others are folded away, and the real total is still reported.' },
         out: { type: 'string', description: 'Output directory for draw; defaults to the workspace root.' },
         name: { type: 'string', description: 'Base file name for draw, without extension; default "architecture".' },

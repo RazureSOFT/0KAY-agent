@@ -22,7 +22,7 @@ export const TOOL_GROUPS: Record<string, ToolGroup> = {
   core: {
     label: 'core',
     hint: 'always loaded',
-    tools: ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'todowrite', 'progress', 'intent', 'fact', 'plan', 'skill', 'question', 'tools'],
+    tools: ['read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'bash', 'todowrite', 'progress', 'intent', 'fact', 'write_plan', 'skill', 'question', 'tools'],
   },
   agent: {
     label: 'agent',
@@ -33,7 +33,7 @@ export const TOOL_GROUPS: Record<string, ToolGroup> = {
   web: {
     label: 'web',
     hint: 'fetching pages, search, papers, API docs, GitHub',
-    tools: ['webfetch', 'websearch', 'papersearch', 'apidocsearch', 'github_search', 'forge', 'forge_repo'],
+    tools: ['webfetch', 'websearch', 'packagesearch', 'papersearch', 'apidocsearch', 'github_search', 'forge', 'forge_repo'],
   },
   docs: {
     label: 'docs',

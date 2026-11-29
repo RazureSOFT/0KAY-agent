@@ -13,6 +13,37 @@ test('greetings and thanks are chat, not tasks', () => {
   }
 });
 
+test('a request to draw something is a task, not chat', () => {
+  // A chat turn gets no gate and no report_artifacts, so mistaking a diagram request for a
+  // chat reply meant the picture could be produced and never reported or shown. Every phrasing
+  // that names a rendered artefact has to land on task.
+  for (const message of [
+    '画个架构图',
+    '画个流程图',
+    '画一张图',
+    '把架构画出来',
+    '输出一张图片',
+    '做个思维导图',
+    '生成架构图',
+    'draw an architecture diagram',
+    'plot the data',
+  ]) {
+    assert.equal(classifyTurn(message).kind, 'task', message);
+  }
+});
+
+test('counting and short replies stay chat', () => {
+  // The counterpart: these produce no artefact, so an intent ledger over them is pure overhead.
+  for (const message of [
+    'count from 1 to 40 slowly, one per line',
+    '数到 40',
+    '讲个笑话',
+    '只回复收到',
+  ]) {
+    assert.equal(classifyTurn(message).kind, 'chat', message);
+  }
+});
+
 test('a request with an action verb is a task', () => {
   for (const message of ['fix the login redirect', '帮我改一下这个按钮的颜色', 'add a test for the parser']) {
     assert.equal(classifyTurn(message).kind, 'task', message);

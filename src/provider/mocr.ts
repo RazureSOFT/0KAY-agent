@@ -29,6 +29,23 @@ export interface GenerateRequest {
   taskId?: string;
   requestId?: string;
   sessionId?: string;
+  /**
+   * Keep this call out of the transcript.
+   *
+   * `generate()` records every model call as a `think` row so the conversation can show
+   * what the model said and thought. That is right for the turns the user is reading, and
+   * wrong for a call the agent makes on its own behalf — a plan review, a delivery review,
+   * a SimuLoop round, an LLM bridge inside a tool. Those carry the parent's `taskId` (they
+   * have to, or cancellation and egress accounting stop reaching them), so without this
+   * flag their raw replies were recorded as child rows and rendered as assistant prose.
+   * The plan reviewer's answer is a JSON verdict; the reader saw
+   * `{"bytes":9925,"preview":"{\"feasibility\":62,...}"}` in the middle of the
+   * conversation, which reads as the model losing its mind.
+   *
+   * Internal calls still reach the provider, still bill, still cancel — they just do not
+   * become part of what the conversation claims the agent said.
+   */
+  internal?: boolean;
 }
 
 export interface Message {
@@ -75,6 +92,8 @@ export interface GenerateResponse {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    /** Part of promptTokens served from the provider's prompt cache. */
+    cachedTokens?: number;
   };
 }
 
@@ -127,6 +146,9 @@ export class MocrProvider {
   private config: MocrConfig;
   private selectedProviders = new Map<string, string>();
   private contextLengths = new Map<string, number>();
+  /** model id -> context length, from the public catalogue. Empty means "could not fetch". */
+  private catalogue: Map<string, number> | null = null;
+  private cataloguePromise: Promise<Map<string, number>> | undefined;
   recorder = taskRecorder;
 
   constructor(config: MocrConfig) {
@@ -160,6 +182,29 @@ export class MocrProvider {
     return { provider: chosen.provider || '', baseUrl: chosen.base_url || '', apiKey: chosen.api_key || '', format: chosen.format || '', model: resolvedModel };
   }
 
+  /**
+   * The context length already known for a model, without any network work.
+   *
+   * The settings list resolves every model of a provider at once; doing a probe per model
+   * there is a request per model to learn what one catalogue fetch already answers. So the
+   * list warms the cache once (`warmContextLengths`) and then reads it synchronously.
+   */
+  cachedContextLength(modelId: string): number {
+    return this.contextLengths.get(modelId) || 0;
+  }
+
+  /** Fill the cache for a batch of models from the catalogue, which is fetched once. */
+  async warmContextLengths(modelIds: string[], signal?: AbortSignal): Promise<void> {
+    const pending = modelIds.map((id) => String(id || '').trim()).filter((id) => id && !this.contextLengths.has(id));
+    if (!pending.length) return;
+    const catalogue = await this.loadCatalogue(signal);
+    if (!catalogue.size) return;
+    for (const id of pending) {
+      const length = matchCatalogue(catalogue, id);
+      if (length > 0) this.contextLengths.set(id, length);
+    }
+  }
+
   async modelContextLength(modelId: string, signal?: AbortSignal): Promise<number> {
     if (!modelId) return 0;
     const cached = this.contextLengths.get(modelId);
@@ -176,8 +221,58 @@ export class MocrProvider {
         if (!length) length = await this.contextLengthFrom(`${endpoint}/models`, headers, timeout, modelId);
       }
     } catch { }
+    // The provider's own /models endpoint almost never carries this: 0 of 211 models on one
+    // OpenAI-compatible endpoint and 0 of 22 on another published a context field. Asking it was
+    // therefore a request per turn that could not succeed, and every window fell through to the
+    // name table. The public catalogue does publish it, so that is asked instead — once, for all
+    // models, and the answer is cached.
+    if (!length) length = await this.contextLengthFromCatalogue(modelId, signal);
     if (length > 0) this.contextLengths.set(modelId, length);
     return length;
+  }
+
+  /**
+   * Context length from the public catalogue.
+   *
+   * Preferred over the name table. The catalogue is maintained as models ship; the table is
+   * written by hand and had gone a generation stale — it claimed 128k for models whose published
+   * window is 1M. Trusting the table over the catalogue meant compacting history at a tenth of
+   * the room available.
+   *
+   * The catalogue does aggregate routing backends and can report the largest window any backend
+   * accepts, so the figure is not a promise from this specific provider. That is the correct
+   * trade here: over-estimating costs one rejected request and a retry, under-estimating throws
+   * away context the model could have used on every single turn.
+   */
+  private async contextLengthFromCatalogue(modelId: string, signal?: AbortSignal): Promise<number> {
+    const catalogue = await this.loadCatalogue(signal);
+    if (!catalogue.size) return 0;
+    return matchCatalogue(catalogue, modelId);
+  }
+
+  /** The catalogue is one document for all models, so it is fetched once and kept. */
+  private async loadCatalogue(signal?: AbortSignal): Promise<Map<string, number>> {
+    if (this.catalogue) return this.catalogue;
+    if (this.cataloguePromise) return this.cataloguePromise;
+    this.cataloguePromise = (async () => {
+      const map = new Map<string, number>();
+      try {
+        const timeout = signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000);
+        const response = await egressFetch('https://openrouter.ai/api/v1/models', { headers: { accept: 'application/json' }, signal: timeout }, 10000);
+        if (response.ok) {
+          const payload: any = await response.json();
+          for (const entry of payload?.data || []) {
+            const id = String(entry?.id || '').toLowerCase();
+            const value = extractContextLength(entry);
+            if (id && value > 0) map.set(id, value);
+          }
+        }
+      } catch { /* offline is a normal case; the name table still answers */ }
+      this.catalogue = map;
+      this.cataloguePromise = undefined;
+      return map;
+    })();
+    return this.cataloguePromise;
   }
 
   private async contextLengthFrom(url: string, headers: Record<string, string>, signal: AbortSignal, matchId = ''): Promise<number> {
@@ -229,9 +324,17 @@ export class MocrProvider {
   }
 
   async *generate(request: GenerateRequest): AsyncGenerator<GenerateResponse> {
+    // Internal calls (plan review, delivery review, SimuLoop, tool LLM bridge) pass
+    // `internal` and are not recorded at all. They are the agent consulting itself, not
+    // the agent speaking; recording them put a raw JSON verdict in the transcript as if
+    // the model had answered with it. See `GenerateRequest.internal`.
+    const record = async (event: Record<string, unknown>) => {
+      if (request.internal) return;
+      await this.recorder.record(event as any);
+    };
     const event = { task_id: `agent-model:${crypto.randomUUID()}`, caller_id: 'agent', kind: 'think', prompt: request.modelId,
       parent_id: request.taskId || '', session_id: request.sessionId || '', state: 'running' };
-    await this.recorder.record(event);
+    await record(event);
     let text = '';
     let reasoning = '';
     let lastPublished = 0;
@@ -243,7 +346,7 @@ export class MocrProvider {
         if (chunk.thinkingContent) reasoning += chunk.thinkingContent;
         if (chunk.done && chunk.text) text = chunk.text;
         if (!chunk.done && (text || reasoning) && !publishing && Date.now() - lastPublished >= 200) {
-          publishing = this.recorder.record({ ...event, result: text, reasoning }).catch(error=>console.warn('Progress delivery failed:',error.message)).finally(()=>{publishing=null});
+          publishing = record({ ...event, result: text, reasoning }).catch(error=>console.warn('Progress delivery failed:',error.message)).finally(()=>{publishing=null});
           lastPublished = Date.now();
         }
         // LENGTH is not a failure: the model hit max_tokens and stopped. The
@@ -259,13 +362,13 @@ export class MocrProvider {
             modelInfo = JSON.stringify({ model: chunk.model || '', requested: chunk.requestedModel || '', fallback: chunk.fallbackReason || '' });
           }
           await publishing;
-          await this.recorder.record({ ...event, state: 'done', result: text, reasoning, args: modelInfo });
+          await record({ ...event, state: 'done', result: text, reasoning, args: modelInfo });
         }
         yield chunk;
       }
     } catch (error: any) {
       await publishing;
-      await this.recorder.record({ ...event, state: request.signal?.aborted ? 'cancelled' : 'failed', result: text, error: error.message, reasoning });
+      await record({ ...event, state: request.signal?.aborted ? 'cancelled' : 'failed', result: text, error: error.message, reasoning });
       throw error;
     }
   }
@@ -386,6 +489,7 @@ export class MocrProvider {
             promptTokens: Number(resp.usage.promptTokens || 0),
             completionTokens: Number(resp.usage.completionTokens || 0),
             totalTokens: Number(resp.usage.totalTokens || 0),
+            cachedTokens: Number(resp.usage.cachedTokens || 0),
           }
         }
         const hasPayload = !!(out.chunk || out.thinkingContent || (out.toolCalls && out.toolCalls.length) || (out.done && out.text));
@@ -472,4 +576,35 @@ export class MocrProvider {
     }
     return chunks;
   }
+}
+
+/**
+ * Find a model in the catalogue by id.
+ *
+ * An exact match on the full id, then on the id with its vendor prefix removed, then the
+ * longest id that the request is a prefix of. Bare `includes` is not used: it matched
+ * `glm-5.3-flashx-legal` when asked for `glm-5.3`, and those are different models.
+ */
+function matchCatalogue(catalogue: Map<string, number>, modelId: string): number {
+  const wanted = modelId.toLowerCase();
+  const exact = catalogue.get(wanted);
+  if (exact) return exact;
+  const tail = wanted.includes('/') ? wanted.slice(wanted.lastIndexOf('/') + 1) : wanted;
+  let best = 0;
+  let bestScore = -1;
+  for (const [id, value] of catalogue) {
+    const bare = id.includes('/') ? id.slice(id.lastIndexOf('/') + 1) : id;
+    // `:batch`, `:free`, `:extended` and friends are a different product with a different
+    // window — `qwen3.8-max-0902:batch` reports 262k while the model itself is 1M. Skipping them
+    // is what keeps a suffix from winning on length alone.
+    if (bare.includes(':')) continue;
+    const same = bare === tail;
+    const extended = bare.startsWith(tail + '-') || tail.startsWith(bare + '-');
+    if (!same && !extended) continue;
+    // Prefer the exact name, then the closest variant. Comparing length was wrong: the *longest*
+    // match wins there, so a dated sibling beat the base model.
+    const score = same ? 1000 : 500 - Math.abs(bare.length - tail.length);
+    if (score > bestScore) { best = value; bestScore = score; }
+  }
+  return best;
 }

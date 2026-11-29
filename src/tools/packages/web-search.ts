@@ -70,3 +70,50 @@ export class ApiDocSearchTool extends Tool {
     } catch (error) { return failure(error); }
   }
 }
+
+/**
+ * Look a name up where the name is the key.
+ *
+ * A handle or a package name is a string with no linguistic signal, which is why the web
+ * engines answer it with whatever it might have been a typo for: a query for a GitHub handle
+ * came back as pages about Riemann, a video site and a forum. The registries answer it
+ * directly instead — the name is either registered there or it is not — so this tool exists to
+ * be used *before* a web search whenever the query looks like an identifier.
+ */
+export class PackageSearchTool extends Tool {
+  get name(): string { return 'packagesearch'; }
+  get description(): string {
+    return 'Look up an exact name in GitHub, GitLab, npm, PyPI and crates.io. Use this before a web search when the query is a single token that looks like a username, package name, module path or repository slug — an identifier is not a phrase, and web engines answer it with near-miss guesses. Returns a hit only for a real registration; an empty list means this name is not registered there (never that it does not exist anywhere).';
+  }
+  get parameters(): Record<string, any> {
+    return { type: 'object', required: ['name'], properties: {
+      name: { type: 'string', description: 'The exact identifier: a user handle, package name or repo slug. One token, no spaces.' },
+      numResults: { type: 'integer', minimum: 1, maximum: 20 },
+    }};
+  }
+  async execute(args: Record<string, any>, context?: ToolContext): Promise<ToolResult> {
+    try {
+      const name = typeof args.name === 'string' ? args.name.trim() : '';
+      if (!name) throw new Error('name is required');
+      const limit = clamp(args.numResults, 10, 1, 20);
+      const endpoint = new URL(`${coreHttpBase()}/api/search/packages`);
+      endpoint.searchParams.set('q', name);
+      endpoint.searchParams.set('n', String(limit));
+      const timeout = AbortSignal.timeout(30000);
+      const signal = context?.signal ? AbortSignal.any([timeout, context.signal]) : timeout;
+      const response = await coreFetch(endpoint.toString(), { headers: coreHeaders(), signal });
+      if (!response.ok) throw new Error(`package search returned ${response.status}`);
+      const body = await response.json();
+      const results = readSearchResults(body, limit);
+      return success({
+        name,
+        // The distinction matters to the caller: "no hits" and "could not reach the registry"
+        // are different answers, and only one of them says anything about the name.
+        found: results.length > 0,
+        searched: ['github', 'gitlab', 'npm', 'pypi', 'crates'],
+        results,
+        errors: Array.isArray(body?.errors) ? body.errors : [],
+      });
+    } catch (error) { return failure(error); }
+  }
+}

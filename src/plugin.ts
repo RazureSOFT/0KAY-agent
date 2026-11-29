@@ -329,6 +329,26 @@ async function registerWithCore(proto: any): Promise<string | null> {
             defaultValue: 'false',
             help: '开启后自动选型：大模型（think）定方案并写出实现提示词，小模型（output）按提示词完成实现；手动指定模型时不生效',
           },
+          {
+            key: 'simuloop',
+            type: 'bool',
+            label: 'SimuLoop 状态编辑循环',
+            defaultValue: 'false',
+            help: '任务开始前先跑几轮"只改状态、不写答案"的推理：模型不重写回答，只对一份 JSON 状态（硬约束 / 已确立结论 / 待验证假设 / 不确定点 / 已排除路径）提局部编辑，并给每条编辑一个写回强度 0–1。低于 0.3 只能记成待验证，0.7 以上才允许覆盖或删除已有结论。循环按状态自身收敛（连续两轮无编辑、假设全部落定、或模型两轮自评已稳定），有硬上限。收敛后的状态作为"已确立的事实"注入主循环，答案仍在最后单独解码。首次调用会多花 1–4 次模型调用',
+          },
+          {
+            key: 'simuloop_rounds',
+            type: 'number',
+            label: 'SimuLoop 最大轮数',
+            defaultValue: '4',
+            help: '硬上限（2–8）。实际轮数通常更少：状态收敛就会提前停，跑满上限说明模型一直没把问题收住',
+          },
+          {
+            key: 'note_simuloop',
+            type: 'note',
+            label: 'SimuLoop 怎么工作',
+            help: '普通循环每一轮都在**重写文本**，所以第 5 轮的答案可能和第 1 轮互相矛盾，而唯一在增长的是长度。\n\nSimuLoop 换掉了载体：每一轮改的是一份**结构化状态**，不是一段叙述。\n\n```json\n{\n  "constraints": ["已确认的硬约束"],\n  "established": [{"claim": "已确立结论", "confidence": 0.85}],\n  "open_hypotheses": [{"hypothesis": "待验证路径", "status": "unresolved", "priority": "high"}],\n  "uncertainties": ["当前无法确定的关键点"],\n  "rejected": ["已排除的路径及原因"]\n}\n```\n\n**门控写回**：模型每轮输出一组 edits，每条带 `write_strength`。编排层按强度决定它能做什么——低于 0.3 只进 `uncertainties`，0.7 以上才允许覆盖或删除 `established` 里的结论。这是**代码里的规则**，不是提示词里的"请保守一点"。\n\n**收敛由状态决定**：连续两轮空编辑、所有假设不再是 unresolved、或模型连续两轮自评 `high`，循环就停。上限只是防死循环。\n\n**解码是独立的一步**：循环内部不产出面向用户的文字，收敛后由主循环基于 `constraints` + `established` 写答案，`rejected` 和 `uncertainties` 作为背景但不写进答案。\n\n这一点很重要：如果每一轮都在写答案，那就只是普通循环多烧几次调用。**沉默地推理**才是它和"多轮改写"的区别。\n\n轮次可以在会话里展开看：每轮改了什么、哪些编辑被门控拒绝、当轮状态摘要。',
+          },
         ],
       },
       {
@@ -656,7 +676,11 @@ async function pollAgentSettings(): Promise<void> {
     const values = { ...(experiments?.values || {}), ...(body?.values || {}) }
     agent.applySettings({
       model_id: typeof values.model_id === 'string' ? values.model_id : '',
-      temperature: Number(values.temperature ?? 0.7),
+      // Omitted rather than defaulted when Core did not send it. `?? 0.7` here
+      // made "the operator chose 0.7" and "the field was never set"
+      // indistinguishable downstream, which is exactly the question a plugin's
+      // `behaviour.model` default has to ask before it may apply.
+      ...(values.temperature === undefined ? {} : { temperature: Number(values.temperature) }),
       max_iterations: Number(values.max_iterations ?? 10),
       max_concurrent_tasks: Number(values.max_concurrent_tasks ?? 5),
       default_agent_type:
@@ -693,6 +717,8 @@ async function pollAgentSettings(): Promise<void> {
       sandbox_mode: typeof values.sandbox_mode === 'string' ? values.sandbox_mode : 'workspace-write',
       minimal_mode: values.minimal_mode === true,
       duet_mode: values.duet_mode === true,
+      simuloop: values.simuloop === true,
+      simuloop_rounds: Number(values.simuloop_rounds ?? 4),
       gate_mode: typeof values.gate_mode === 'string' ? values.gate_mode : 'full',
       reviewer_model: typeof values.reviewer_model === 'string' ? values.reviewer_model : '',
       gate_max_rejects: Number(values.gate_max_rejects ?? 3),

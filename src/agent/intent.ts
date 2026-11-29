@@ -108,6 +108,49 @@ export class IntentLedger {
     return this.check();
   }
 
+  /**
+   * Replace the whole list with a human's version.
+   *
+   * The ledger is normally the model's own record, and the gate works because
+   * nothing else writes to it. A person looking at the list is the one exception:
+   * a wrong row (a reviewer's invention, a description that says the wrong thing)
+   * would otherwise count against the turn forever, and the only way to fix it
+   * would be to start the task over.
+   *
+   * The rate is still derived, never accepted: the caller supplies entries, and
+   * `check` recomputes the score from them. An edit that removes every row
+   * therefore leaves 0%, not whatever the removed rows had scored.
+   */
+  replace(raw: Array<Record<string, any>>, approach?: string): IntentCheck {
+    const now = Date.now();
+    const seenIds = new Set<string>();
+    const intents: Intent[] = [];
+    for (const entry of Array.isArray(raw) ? raw : []) {
+      const description = clean(entry?.description, 400);
+      if (!description) continue;
+      let id = clean(entry?.id, 64) || `u${intents.length + 1}`;
+      // Two rows with one id would make the list un-editable on the next save,
+      // because the id is how a row is addressed.
+      if (seenIds.has(id)) id = `u${intents.length + 1}`;
+      seenIds.add(id);
+      intents.push({
+        id,
+        description,
+        method: clean(entry?.method, 600),
+        status: INTENT_STATUSES.includes(entry?.status) ? entry.status : 'pending',
+        evidence: clean(entry?.evidence, 600),
+        source: (['agent', 'reviewer', 'user'] as IntentSource[]).includes(entry?.source) ? entry.source : 'user',
+        updatedAt: now,
+      });
+    }
+    this.state = {
+      intents,
+      completionRate: this.state.completionRate,
+      approach: approach === undefined ? this.state.approach : clean(approach, 600),
+    };
+    return this.check();
+  }
+
   /** Applies the reviewer's correction: it may add intents the agent missed. */
   addMissing(descriptions: string[]): Intent[] {
     const added: Intent[] = [];

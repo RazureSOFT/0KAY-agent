@@ -15,7 +15,19 @@ export class IntentTool extends Tool {
   get name(): string { return 'intent'; }
 
   get description(): string {
-    return 'Record or update the list of things the user asked for (the intent ledger), on tasks that have a completion gate. Call it once you understand the request, and again whenever the list or a status changes. The completion rate is derived from these entries; a 100% claim is rejected while any entry is open. Do not use it for a plain chat reply — a short answer that produces no artefact has no gate to satisfy.';
+    return [
+      // Every tool description is paid for on every turn. This one is the ledger's whole manual,
+      // so it carries the two moves and the judgement call and nothing else.
+      'Track what the request needs and how far it has got (the intent ledger).',
+      'Create: one entry per thing the user asked for, with `method` saying how you will deliver it.',
+      'Complete: resend the list with that entry done and its `evidence`. Same id updates, new id appends.',
+      // Naming the shapes beats "you decide": a single lookup was read as worth tracking.
+      'Do NOT call this for a simple request — an answer, a chat reply, one lookup or API call, one command,',
+      'one file read. Do it and answer. Use it when the work has parts: several files, a change plus its',
+      'verification, or ordered steps. The harder the work, the more the list helps.',
+      'The completion rate is derived, not typed. 100% with an entry still open is rejected; 100% after',
+      'changing files is reviewed by a second model that reads them.',
+    ].join(' ');
   }
 
   get parameters(): Record<string, any> {

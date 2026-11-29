@@ -54,8 +54,8 @@ const SOCIAL = [
 
 /** A verb, a path, a command, or an artefact — the minimum for "a job to do". */
 const WORK = [
-  /\b(add|create|build|make|write|fix|change|update|refactor|remove|delete|rename|move|implement|install|run|test|check|verify|debug|optimi[sz]e|migrate|upgrade|downgrade|deploy|publish|release|document|explain|review|find|search|list|compare|generate|design|draw|translate|summari[sz]e|analy[sz]e)\b/i,
-  /(帮我|请|麻烦|我要|我想|能不能|可以帮|改|修|加|写|做|建|删|查|跑|测|优化|重构|部署|发布|整理|生成|分析|翻译|解释|设计|对比|找|搜)/,
+  /\b(add|create|build|make|write|fix|change|update|refactor|remove|delete|rename|move|implement|install|run|test|check|verify|debug|optimi[sz]e|migrate|upgrade|downgrade|deploy|publish|release|document|explain|review|find|search|list|compare|generate|design|draw|render|plot|chart|diagram|translate|summari[sz]e|analy[sz]e)\b/i,
+  /(帮我|请|麻烦|我要|我想|能不能|可以帮|改|修|加|写|做|建|删|查|跑|测|优化|重构|部署|发布|整理|生成|分析|翻译|解释|设计|对比|找|搜|画|绘制|出图|导图|输出图|张图)/,
   /[\/\\][\w.-]+\.\w{1,6}\b/,
   /\b[\w.-]+\.(ts|tsx|js|jsx|vue|go|py|rs|java|json|md|css|ya?ml|toml|sh|ps1|sql|html)\b/i,
 ];

@@ -49,6 +49,10 @@ export interface PlanRecord {
   diagram?: string;
   openQuestions?: string[];
   createdAt: number;
+  /** Project the plan belongs to; the build workspace defaults to this name. */
+  project?: string;
+  /** Absolute path of the `.plan.md` file once it is on disk. */
+  file?: string;
 }
 
 const plans = new Map<string, PlanRecord>();
@@ -83,12 +87,14 @@ function firstHeading(markdown: string): string {
 }
 
 export class PlanTool extends Tool {
+  // Named `write_plan` because that is what it does: the plan is a file with a
+  // fixed name, and the Build button on that file is how the next run starts.
   get name(): string {
-    return 'plan';
+    return 'write_plan';
   }
 
   get description(): string {
-    return 'Submit the finished implementation plan for this planning run. Call it once, at the end, instead of finish. The user gets a card with a Build button that starts an execution task from this plan, so write it for an executor with no context: exact file paths, exact commands, verification steps, risks and rollback. A plan reviewer may reject the plan for falling below the quality bar; when it does, the reply lists the objections — address them and call this again with the revised plan.';
+    return 'Write the finished implementation plan to disk for this planning run. Call it once, at the end, instead of finish. The file is named <project>_<timestamp>.plan.md at the workspace root, and the user gets a Build this plan button on that file (and on the plan card here) that starts an execution task from it. So write it for an executor with no context: exact file paths, exact commands, verification steps, risks and rollback. A plan reviewer may reject the plan for falling below the quality bar; when it does, the reply lists the objections — address them and call this again with the revised plan.';
   }
 
   get parameters(): Record<string, any> {
@@ -150,6 +156,7 @@ export class PlanTool extends Tool {
       ? missingSections(doc)
       : SECTIONS.filter((section) => !section.test.test(markdown)).map((section) => section.id);
     const diagram = doc ? diagramFor(doc) : '';
+    const project = planProjectName(context.cwd || process.cwd());
     const record: PlanRecord = {
       title: String(args.title || doc?.goal || firstHeading(markdown) || 'Plan').slice(0, 160),
       markdown,
@@ -160,6 +167,10 @@ export class PlanTool extends Tool {
       ...(diagram ? { diagram } : {}),
       ...(doc && doc.open_questions.length ? { openQuestions: doc.open_questions } : {}),
       createdAt: Date.now(),
+      // The build button defaults its workspace to `<home>/0kay-agent/<project>/`,
+      // so the project name has to travel with the record, not be re-derived
+      // from a title in the browser.
+      project,
     };
 
     // The plan is checked before it is recorded as ready. A plan below the
@@ -182,6 +193,7 @@ export class PlanTool extends Tool {
     // when the process is, and the file is what makes it reviewable later,
     // diffable in git, and buildable from the file manager.
     const saved = await savePlan(context.cwd, record);
+    if (saved) record.file = saved;
 
     void taskRecorder
       .record({
@@ -193,7 +205,7 @@ export class PlanTool extends Tool {
         progress: 100,
         phase: 'done',
         note: `plan ready: ${record.title}`,
-        plan: JSON.stringify({ title: record.title, markdown, steps: record.steps, demo_html: record.demoHtml || '', structured: record.structured || null, diagram: record.diagram || '', open_questions: record.openQuestions || [] }),
+        plan: JSON.stringify({ title: record.title, markdown, steps: record.steps, demo_html: record.demoHtml || '', structured: record.structured || null, diagram: record.diagram || '', open_questions: record.openQuestions || [], project: record.project || '', file: record.file || '' }),
       })
       .catch(() => undefined);
 
@@ -201,6 +213,7 @@ export class PlanTool extends Tool {
       accepted: true,
       title: record.title,
       steps: record.steps,
+      project: record.project,
       ...(saved ? { file: saved } : {}),
       ...(missing.length ? { missing_sections: missing, note: 'the plan can still be built; add these sections if they change the approach' } : {}),
     });
@@ -321,29 +334,47 @@ async function reviewPlanIfConfigured(
 }
 
 /**
- * Write the plan beside the project as `<slug>.plan.md`.
+ * Write the plan into the workspace as `<project>_<timestamp>.plan.md`.
  *
- * `.plan.md` is the extension the whole system looks for: the file manager
- * offers Build on these files, and a planning task's sandbox may write no
- * other kind of file. The name comes from the title so a directory of plans
- * reads like a list of what was decided.
+ * The name is the contract: the plan card and the file manager both offer Build
+ * on a file ending in `.plan.md`, and a planning task's sandbox may write no
+ * other kind of file. The project name comes from the workspace folder so a
+ * directory of plans reads like a list of what was decided, and the timestamp
+ * keeps a re-plan from silently overwriting the one the user already read.
  */
+function planTimestamp(at: number): string {
+  const d = new Date(at);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+}
+
+/** Exported for the tests that pin the file naming. */
+export const planTimestampForTest = planTimestamp;
+
+/** A filename-safe project name from the workspace folder. */
+export function planProjectName(cwd: string): string {
+  const base = String(cwd || '').split(/[\\/]+/).filter(Boolean).pop() || 'project';
+  const slug = base
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+  return slug || 'project';
+}
+
 async function savePlan(cwd: string, record: PlanRecord): Promise<string> {
   try {
     const fs = await import('fs/promises');
     const path = await import('path');
-    const dir = path.join(cwd || process.cwd(), '.0kay', 'plans');
-    await fs.mkdir(dir, { recursive: true });
-    const slug = record.title
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 60) || 'plan';
-    const file = path.join(dir, `${slug}${PLAN_SUFFIX}`);
+    // At the workspace root, not under a dot-directory: the file manager shows
+    // the tree the user works in, and a plan they cannot see is a plan they
+    // cannot build.
+    const dir = cwd || process.cwd();
+    const project = record.project || planProjectName(dir);
+    const file = path.join(dir, `${project}_${planTimestamp(record.createdAt)}${PLAN_SUFFIX}`);
     const header = `<!-- 0kay plan · ${new Date(record.createdAt).toISOString()} · ${record.steps} steps -->\n\n`;
     await fs.writeFile(file, header + record.markdown + '\n', 'utf8');
-    if (record.diagram) await fs.writeFile(path.join(dir, `${slug}.diagram.mmd`), record.diagram, 'utf8');
-    if (record.demoHtml) await fs.writeFile(path.join(dir, `${slug}.demo.html`), record.demoHtml, 'utf8');
+    if (record.diagram) await fs.writeFile(file.replace(/\.plan\.md$/, '.diagram.mmd'), record.diagram, 'utf8');
+    if (record.demoHtml) await fs.writeFile(file.replace(/\.plan\.md$/, '.demo.html'), record.demoHtml, 'utf8');
     return file;
   } catch {
     // A plan that could not be written is still a plan; the card and the

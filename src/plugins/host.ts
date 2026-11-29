@@ -4,6 +4,7 @@ import { pathToFileURL } from 'url'
 import { Tool, type ToolContext, type ToolResult } from '../tools/types.js'
 import type { PluginManifest, LoadedPlugin } from './manifest.js'
 import { scanPlugins } from './manifest.js'
+import { Context, createRoot } from '../kernel/context.js'
 
 /**
  * The surface a plugin module receives.
@@ -137,6 +138,17 @@ export class PluginHost {
   private hooks = new Map<string, HookState>()
   private loadedAt = 0
   private readonly roots: string[]
+  /**
+   * One kernel scope per loaded plugin, keyed by manifest name.
+   *
+   * `load()` rebuilds every plugin from disk, which is a reload, not an unload:
+   * it also resets the plugins that were fine. With a scope per plugin, `unload`
+   * can remove exactly one — its tools, its prompt text, its hooks — and leave
+   * the rest untouched. That distinction is the reason this host has a kernel at
+   * all; without it "disable this plugin" means "restart everything".
+   */
+  private scopes = new Map<string, Context>()
+  private readonly kernel = createRoot()
 
   /**
    * @param roots Directories to read, in priority order. A name found in an
@@ -156,6 +168,10 @@ export class PluginHost {
   }
 
   async load(): Promise<void> {
+    // Disposing the old scopes first is what keeps a reload from leaking: the
+    // previous generation's hooks and services would otherwise stay registered
+    // alongside the new ones, and every reload would double them.
+    this.disposeScopes()
     this.plugins = []
     this.errors = []
     const seen = new Set<string>()
@@ -172,6 +188,38 @@ export class PluginHost {
     this.loadedAt = Date.now()
   }
 
+  /**
+   * Remove one plugin without touching the others.
+   *
+   * This is the operation the kernel exists for. `load()` is a reload — it
+   * rebuilds every plugin from disk — so before this method the only way to
+   * disable one plugin was to reload all of them, and there was no way at all to
+   * remove one whose tools had already been handed to the registry.
+   */
+  unload(name: string): boolean {
+    const scope = this.scopes.get(name)
+    const listed = this.plugins.some((plugin) => plugin.manifest.name === name)
+    // A plugin whose module failed to load has no scope but is still listed.
+    // Returning early on the missing scope made it impossible to remove, which
+    // left a broken plugin occupying the list with no way to dismiss it.
+    if (!scope && !listed) return false
+    // The scope owns the plugin's effects; disposing it is the whole removal.
+    scope?.dispose()
+    this.scopes.delete(name)
+    this.plugins = this.plugins.filter((plugin) => plugin.manifest.name !== name)
+    return true
+  }
+
+  /** Names currently loaded, in load order. */
+  loaded(): string[] {
+    return this.plugins.map((plugin) => plugin.manifest.name)
+  }
+
+  private disposeScopes(): void {
+    for (const scope of this.scopes.values()) scope.dispose()
+    this.scopes.clear()
+  }
+
   private async materialise(plugin: LoadedPlugin): Promise<LoadedModulePlugin> {
     const record: LoadedModulePlugin = {
       ...plugin,
@@ -180,7 +228,13 @@ export class PluginHost {
       promptText: plugin.manifest.behaviour?.prompt || '',
       logs: [],
     }
-    if (!plugin.manifest.entry) return record
+    if (!plugin.manifest.entry) {
+      // A declarative-only plugin (manifest with `behaviour.prompt`, no module)
+      // still gets a scope: it contributes prompt text, and unloading it has to
+      // remove that text the same way a module plugin's is removed.
+      this.scopes.set(plugin.manifest.name, this.kernel.plugin(`plugin:${plugin.manifest.name}`, () => {}))
+      return record
+    }
     const granted = new Set(plugin.manifest.permissions || [])
     const dir = plugin.dir
     const api: PluginApi = {
@@ -231,6 +285,21 @@ export class PluginHost {
         throw new Error('module must export a default function (or `register`)')
       }
       const returned = await factory(api)
+      // The scope owns this plugin's record. Unloading it has to remove what the
+      // record adds to the host — its tools, its prompt text, its hooks — and
+      // the record is what those readers look at, so the scope clears it.
+      //
+      // `unload()` disposes the scope and drops the record from `this.plugins`,
+      // but a caller that took a reference to the record (the tool registry, for
+      // one) would keep seeing the tools. Clearing in place is what makes the
+      // removal visible through every reference.
+      this.scopes.set(plugin.manifest.name, this.kernel.plugin(`plugin:${plugin.manifest.name}`, (scope) => {
+        scope.effect('record', () => {
+          record.tools = []
+          record.promptText = ''
+          record.hooks = {}
+        })
+      }))
       if (returned && typeof returned === 'object') {
         const hooks = returned as Record<string, unknown>
         // A plugin that hangs out a hook without the permission does not get to
@@ -261,6 +330,11 @@ export class PluginHost {
       }
     } catch (error) {
       record.loadError = error instanceof Error ? error.message : String(error)
+      // A plugin that failed to load must not keep a scope: it would be listed as
+      // unloadable while contributing nothing, and `unload()` would report a
+      // removal that had no effect.
+      this.scopes.get(plugin.manifest.name)?.dispose()
+      this.scopes.delete(plugin.manifest.name)
     }
     return record
   }
@@ -329,6 +403,36 @@ export class PluginHost {
     return out
   }
 
+  /**
+   * The `behaviour.rules` texts whose trigger matches this message.
+   *
+   * The trigger is compared the way the rule library compares a rule: after
+   * lowercasing and splitting on non-word characters, a phrase that appears in
+   * the message wins, and otherwise any one word of two or more characters is
+   * enough. That is deliberately loose — a plugin trigger is a topic ("refactor",
+   * "migration"), not an expression — but it is the same looseness the library
+   * already applies to a rule it learned, so a plugin rule behaves like a rule.
+   *
+   * Order is preserved: the manifest lists the rules in the order the author
+   * meant, and re-sorting by score would make the injected block change between
+   * two messages that scored the same.
+   */
+  matchingRules(message: string): string[] {
+    const hay = String(message || '').toLowerCase()
+    if (!hay.trim()) return []
+    const words = new Set(hay.split(/[^a-z0-9_\u4e00-\u9fa5]+/).filter((word) => word.length >= 2))
+    const out: string[] = []
+    for (const rule of this.rules()) {
+      const trigger = rule.trigger.toLowerCase().trim()
+      if (!trigger) continue
+      const parts = trigger.split(/[^a-z0-9_\u4e00-\u9fa5]+/).filter((word) => word.length >= 2)
+      const hit = hay.includes(trigger) || parts.some((word) => words.has(word) || hay.includes(word))
+      if (hit) out.push(rule.text)
+    }
+    return out
+  }
+
+
   /** Tool names hidden by any enabled plugin. */
   hiddenTools(): Set<string> {
     const hidden = new Set<string>()
@@ -336,6 +440,33 @@ export class PluginHost {
       for (const name of plugin.manifest.behaviour?.tools?.hide || []) hidden.add(name)
     }
     return hidden
+  }
+
+  /**
+   * Group membership declared by plugins, as tool → group.
+   *
+   * Exists because the group index in `tools/groups.ts` is a static map built
+   * from the built-in catalogue, so a plugin tool is in no group at all. With
+   * progressive disclosure on, "in no group" reads as "always loaded" for
+   * visibility and as "in no group" for the deferred index — so a tool the
+   * plugin meant to put in `core` is neither loaded nor mentioned.
+   *
+   * A plugin may only move its *own* tools. Grouping a built-in would let a
+   * plugin hide a tool by burying it in a group nobody loads, which is a
+   * capability the declared half deliberately does not have.
+   */
+  declaredGroups(): Map<string, string> {
+    const out = new Map<string, string>()
+    for (const plugin of this.plugins) {
+      const own = new Set(plugin.tools.map((tool) => tool.name))
+      for (const [group, names] of Object.entries(plugin.manifest.behaviour?.tools?.group || {})) {
+        if (!group) continue
+        for (const name of names) {
+          if (own.has(name)) out.set(name, group)
+        }
+      }
+    }
+    return out
   }
 
   /** Tools registered by plugin modules, ready for the registry. */
@@ -358,14 +489,6 @@ export class PluginHost {
       if (out.max_tokens === undefined && model.max_tokens !== undefined) out.max_tokens = model.max_tokens
     }
     return out
-  }
-
-  autoApprove(): string[] {
-    const out = new Set<string>()
-    for (const plugin of this.plugins) {
-      for (const name of plugin.manifest.behaviour?.auto_approve || []) out.add(name)
-    }
-    return [...out]
   }
 
   async taskStart(input: { prompt: string; cwd: string; taskId: string; sessionId?: string }): Promise<void> {

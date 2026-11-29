@@ -43,3 +43,14 @@ test('the intent tool is hidden for the ungated task only', () => {
   assert.equal(visibleFor(['t1'], 't1')('read'), true);
   assert.equal(visibleFor(['t1'], 't2')('intent'), true);
 });
+
+test('the tool description says which requests are too simple to track', () => {
+  // The gate directive and this description are both read by the model every turn; they must not
+  // disagree about the exemption, so both are pinned to the same shapes.
+  const text = new IntentTool().description;
+  assert.match(text, /Do NOT call this for a simple request/);
+  for (const shape of ['one lookup or API call', 'one command', 'one file read']) {
+    assert.ok(text.includes(shape), `the exemption should name "${shape}"`);
+  }
+  assert.match(text, /Use it when the work has parts/);
+});

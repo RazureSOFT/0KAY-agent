@@ -44,7 +44,6 @@ The settings page has the same list with switches, under Agent → plugins.
     "rules": [{ "trigger": "refactor", "text": "A rule the rule library adds." }],
     "tools": { "hide": ["browser"], "group": { "core": ["my_tool"] } },
     "model": { "temperature": 0.2 },
-    "auto_approve": ["my_safe_tool"],
     "always_rules": ["A rule injected into every task in this workspace."],
     "intents": [{ "id": "p1", "description": "Closed only when this plugin is satisfied" }],
     "gate": { "enabled": true }
@@ -67,9 +66,9 @@ Everything under `behaviour` is data. Nothing runs for it.
   deployment must not use, or one your plugin replaces.
 - **`tools.group`** — move a tool into a group, which affects when progressive
   disclosure mentions it.
-- **`model`** — defaults the plugin wants. The operator's own setting still wins.
-- **`auto_approve`** — extra tool names that run without an approval prompt.
-  Think twice: this is the opposite of a safety feature.
+- **`model`** — defaults the plugin wants. `temperature` only applies when the
+  operator has never set one; `max_tokens` is applied as a floor on the turn's
+  computed budget, so a plugin can ask for more room but not for less.
 - **`always_rules`** — rules injected into every task, not only the turns whose
   words happen to match. Workspace policy belongs here; a learned correction
   belongs in `rules`.

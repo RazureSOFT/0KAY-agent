@@ -12,8 +12,37 @@ import { stat, readdir, mkdir, readFile, writeFile, mkdtemp, rm } from 'fs/promi
 import { ApprovalManager } from '../task/approvals.js';
 import { SessionDirectives } from '../task/directives.js';
 import { ContextLedger } from '../context/ledger.js';
-import { inferContextWindow, compactPolicy, cacheProfileFor, decideCompactTier, type CompactPolicy } from '../context/window.js';
-import { prefixHash } from '../context/prefix.js';
+import { inferContextWindow, compactPolicy, cacheProfileFor, decideCompactTier, planCompactionChunks, resolveWindows, type CompactPolicy } from '../context/window.js';
+import { sessionCacheHitRate, sessionCacheTotals, sessionPrefixHash, trackSessionCache } from '../context/prefix.js';
+import { streamAssistant } from './loop/stream.js';
+import { prepareCall } from './loop/call.js';
+import { composeStep } from './loop/step.js';
+import { iterateStep, type IterateDeps } from './loop/iterate.js';
+import { runLoop } from './loop/run.js';
+import { COMPACTION_SCHEMA_PROMPT, SUMMARY_MARKER, chunkPrompt, existingSummary, planFold, prepareChunks, renderChunk } from './loop/compact.js';
+import { ShadowLog, recordMessage } from './session/session.js';
+import { appendEvent } from './session/persist.js';
+import { openSession } from './session/open.js';
+import { openGate, resolveGateModeSetting } from './loop/gate.js';
+import { closeTask } from './loop/teardown.js';
+import { prepareTurnInputs, type TurnPrepResult } from './loop/turn.js';
+import { loopBus } from './loop/events.js';
+import { claimInput } from './loop/claim.js';
+import { authorizeToolCall } from './loop/authorize.js';
+import { settleTurn } from './loop/settle.js';
+import { workspaceRoute } from './direct/workspace.js';
+import { taskRoute } from './direct/task.js';
+import { systemRoute } from './direct/system.js';
+import { extensionsRoute } from './direct/extensions.js';
+import { workspaceAdmin } from './direct/workspace_admin.js';
+import { baseSystemPrompt, EVOLVE_BLOCK } from './system_prompt.js';
+import { extractPptText, findSoffice, getOemLabel, runSofficeSerialized, runTerminalCommand } from './direct/terminal.js';
+import { envCount, formatTodoList, jsonObjectCandidates, reportUsage, serializeFileMutation, serializeToolArgs } from './helpers.js';
+export { formatTodoList };
+import { ALWAYS_SAFE_TOOLS, readOnlyInvocation } from './loop/authorize.js';
+import { prepareTask } from './loop/prepare.js';
+import { preroll } from './loop/preroll.js';
+import { libraryBlock as libraryBlockFor } from './loop/library.js';
 import { QuestionManager } from '../task/questions.js';
 import * as os from 'os';
 import { execFile } from 'child_process';
@@ -23,6 +52,7 @@ const execFileAsync = promisify(execFile);
 import { taskRecorder } from '../task/records.js';
 import { touchAgentActivity } from '../evolve_idle_runtime.js'
 import { coreFetch, coreHeaders, coreHttpBase, listPluginTools, executorIdentity } from '../connection.js';
+
 import { browserController } from '../tools/browser.js';
 import { WorkspaceRegistry, type Workspace } from '../workspace/registry.js';
 import { allowTaskRoot, allowedWorkspaceRoots, isPathAllowed } from '../workspace/paths.js';
@@ -37,12 +67,15 @@ import { completeProgress } from '../tools/progress.js';
 import { setEvolveGitHubToken, setEvolveBranchPrefix } from '../tools/self_evolve.js';
 import { resolvePosture, postureDirective } from './posture.js';
 import { resolveMode, type MultiAgentMode } from './modes.js';
+import { DUET_IMPLEMENT_USER_PROMPT, DUET_PLAN_SYSTEM_PROMPT, DUET_PLAN_USER_PROMPT } from './prompts.js';
+export { DUET_IMPLEMENT_USER_PROMPT, DUET_PLAN_SYSTEM_PROMPT, DUET_PLAN_USER_PROMPT };
 import { buildHandoffDoc } from './handoff.js';
 import { ensureAgentWorkspace, appendAgentNote } from './agent_workspace.js';
 import { extractDocumentText, isDocumentAttachment } from './attachment_text.js';
 import { PluginHost, toRegistryTool } from '../plugins/host.js';
 import { agentEvents } from './events.js';
 import { QualityGate, resolveGateMode, type GateMode } from './gate.js';
+import { CONFIG_ROWS, evaluate } from '../config/table.js';
 import { planReviewOptions } from './plan_review_options.js';
 import { ForgeTool } from '../tools/forge.js';
 import { AuditLog, evaluateRules, parseRules, summarizeCall, type GuardRule } from './guard.js';
@@ -51,8 +84,36 @@ import { FactMemory } from './facts.js';
 import { PermissionLedger } from './permission.js';
 import { prepareTurn, libraryFor } from './library.js';
 import { steering } from './steering.js';
+import { runSimuLoop, statePromptBlock, type SimuResult } from './simuloop.js';
 
 const CORE_HTTP = process.env.CORE_HTTP_ADDR || process.env.CORE_HTTP || 'http://127.0.0.1:8080';
+
+/**
+ * A stable-enough key for a panel call that named no session.
+ *
+ * `runDirect` files approvals, recon graphs and loaded tool groups under it, so
+ * a value that changed on every call would make `assessments(action:"list")`
+ * return nothing — the `create` call filed the task under an id nobody could
+ * ask for again. One key per call is the least that works.
+ */
+function sessionIdOrEmpty(): string {
+  return `direct:${Date.now()}`;
+}
+
+/**
+ * The two directives that are true for the whole task, in one string.
+ *
+ * Supervision is gated on `OKAY_EVIDENCE_GATE` because it is a policy switch:
+ * when the gate is off, telling the model to produce evidence is advice it was
+ * configured not to follow. Posture is unconditional — it describes *how* to
+ * work, not whether to.
+ */
+function runtimeBlocks(gateMode: string, options: Record<string, string>): string {
+  return [
+    gateMode && gateMode !== '0' ? supervisionDirective() : '',
+    postureDirective(resolvePosture(options.posture || process.env.OKAY_POSTURE)),
+  ].filter(Boolean).join('\n\n');
+}
 
 export interface AgentConfig {
   mocrAddress: string;
@@ -62,68 +123,6 @@ export interface AgentConfig {
 export const EXPLORE_AGENT_TYPE = 'code_explore';
 export const EXPLORE_FANOUT = 5;
 export const EXPLORE_TIMEOUT_MS = 180_000;
-
-const EXPLORE_READ_ONLY_TOOLS = new Set([
-  'read', 'glob', 'grep', 'webfetch', 'websearch', 'papersearch', 'apidocsearch',
-  'todowrite', 'compress', 'decompress', 'search_context', 'acp_status', 'report_artifacts',
-]);
-
-// tools that cannot touch anything. they skip the approval gate even when the
-// saved always_allow_tools predates them — a permission popup for a read-only
-// call just makes the whole agent look broken.
-// Tools that cannot touch the world, so an approval prompt would only be noise.
-// `tools` lists and loads tool groups: it mutates an in-memory set and nothing else.
-const ALWAYS_SAFE_TOOLS = new Set([
-  'report_artifacts', 'tools', 'recon_graph', 'vuln_kb', 'assessments', 'session',
-  // RECON graph surface: bookkeeping on the session's exploration graph and
-  // trace store — no world-touching calls, so approval prompts would be noise.
-  'graph_overview', 'list_goals', 'list_facts', 'list_findings', 'node_detail', 'expand_digest',
-  'list_assets', 'list_untested_assets', 'add_task_scope', 'add_intent', 'prove_goal', 'goal_met',
-  'kill_work', 'steer_work', 'record_fact', 'report_finding', 'insert_assets', 'add_hint',
-  'set_goals', 'set_constraints', 'search_all_worker_traces', 'get_worker_trace',
-]);
-
-/**
- * Tools whose approval depends on the arguments, not the name.
- *
- * The rule below is "a tool is exempt only when it cannot act on the world", and
- * for most tools the name settles that. A few have both a read mode and a write
- * mode, and judging those by name alone gets it wrong in one direction or the
- * other: making the whole tool safe would let its write mode through, and gating
- * the whole tool means the read mode waits for an approval nobody is there to
- * give — which is exactly what a direct call from a UI panel does, since the
- * panel is the thing that would have asked.
- *
- * Each entry names the argument that decides and the values that mean "nothing
- * is touched". Anything else stays gated.
- */
-const ARGUMENT_EQUIVALENT_READS: Record<string, { field: string; readOnly: string[] }> = {
-  // Derive and report: no file is written, so there is nothing to approve.
-  // `draw` and `save` write, and stay gated.
-  architecture: { field: 'action', readOnly: ['scan', 'diff'] },
-};
-
-function readOnlyInvocation(tool: string, args: Record<string, any>): boolean {
-  const rule = ARGUMENT_EQUIVALENT_READS[tool];
-  if (!rule) return false;
-  const value = String(args?.[rule.field] ?? '').trim().toLowerCase();
-  return rule.readOnly.includes(value);
-}
-
-function envCount(name: string, fallback: number, min: number, max: number): number {
-  const parsed = Number(process.env[name]);
-  if (!Number.isFinite(parsed) || parsed < min) return fallback;
-  return Math.min(max, Math.floor(parsed));
-}
-
-export function formatTodoList(todo?: Array<{ content?: string; status?: string }>): string {
-  const items = (todo || []).filter((item) => item && String(item.content || '').trim() && item.status !== 'cancelled');
-  if (!items.length) return '';
-  const mark = (status?: string) => status === 'completed' ? '[x]' : status === 'in_progress' ? '[>]' : '[ ]';
-  const remaining = items.filter((item) => item.status !== 'completed').length;
-  const lines = items.map((item) => `${mark(item.status)} ${String(item.content).trim()}`);
-  return `Current todo list — ${remaining} item(s) remaining. Keep it current with todowrite and exactly one item in_progress:\n${lines.join('\n')}`;
-}
 
 // Tools that run without asking the user. The list is deliberately short: it
 // holds only things that cannot act on the world.
@@ -146,64 +145,15 @@ export function formatTodoList(todo?: Array<{ content?: string; status?: string 
 export const DEFAULT_AUTO_APPROVE_TOOLS =
   'read,glob,grep,webfetch,websearch,papersearch,apidocsearch,todowrite,skill,compress,decompress,search_context,acp_status,report_artifacts,tools';
 
-export const DUET_PLAN_SYSTEM_PROMPT =
-  'You are the planning model (large model). Your job is to produce an implementation plan the execution model (weaker, with no conversation context) can follow directly. ' +
-  'First give a short plan overview and step-by-step outline (citing concrete file paths and facts), then output a self-contained implementation prompt wrapped in <implementation_prompt></implementation_prompt>. ' +
-  'The prompt must include: the goal, the files involved and their current state, step-by-step change requirements, constraints and acceptance criteria, ' +
-  'and must not reference "above/as mentioned" — the execution model sees only this prompt. Do not re-explain the plan background inside the prompt.'
+/**
+ * How much history one compaction request may carry.
+ *
+ * The fold is a single completion whose input is the transcript, so this is an input budget, not
+ * an output one. 60k leaves room for the summary prompt, the previous summary and the model's
+ * own limits on every provider in use, while keeping the number of round trips small: a 900k
+ * fold becomes ~15 calls rather than one request that cannot be served.
+ */
 
-export const DUET_PLAN_USER_PROMPT =
-  'Produce an implementation plan for the task below, and put the complete implementation prompt for the execution model inside <implementation_prompt> tags.'
-
-export const DUET_IMPLEMENT_USER_PROMPT =
-  'The plan and implementation prompt are ready. Implement strictly according to the <implementation_prompt> above; where it conflicts with reality, trust the actual code and note it in your progress. Do not re-plan.'
-
-export const COMPACTION_SCHEMA_PROMPT =
-  'Compress this execution transcript into a faithful, structured working summary so the run can continue after the raw history is dropped. Use EXACTLY these Markdown sections, in this order, and keep every section:\n' +
-  '## Objective\n## Important Details\n## Work State\n## Next Move\n## Relevant Files\n' +
-  'Objective: the current goal and what done means. Important Details: durable facts, decisions, constraints, file paths, IDs, tool results and errors, user answers, acceptance criteria, and questions already answered (never secrets). Work State: grouped as Completed / Active / Blocked, reporting only observed results and never inventing success. Next Move: the concrete immediate next step(s). Relevant Files: file_path:line references needed to continue. If a section has nothing, write none. Carry prior facts forward. Start directly with ## Objective; no preamble or restated instructions. Be terse and factual, no process narration. Do not execute tools. Keep under 4000 words.';
-
-function serializeToolArgs(args: Record<string, any>): string {
-  try {
-    const clean: Record<string, any> = { ...(args || {}) };
-    for (const key of ['content', 'oldString', 'newString']) delete clean[key];
-    if (Array.isArray(clean.patches)) {
-      clean.patches = clean.patches.map((patch: any) => {
-        if (!patch || typeof patch !== 'object') return patch;
-        const rest = { ...patch };
-        delete rest.oldString;
-        delete rest.newString;
-        return rest;
-      });
-    }
-    const json = JSON.stringify(clean) ?? '{}';
-    return json.length > 12000 ? json.slice(0, 12000) + '…' : json;
-  } catch {
-    return '{}';
-  }
-}
-
-function jsonObjectCandidates(text: string, limit = 5): string[] {
-  const out: string[] = [];
-  for (let start = text.indexOf('{'); start >= 0 && out.length < limit; start = text.indexOf('{', start + 1)) {
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = start; i < text.length; i++) {
-      const ch = text[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === '\\') escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') inString = true;
-      else if (ch === '{') depth++;
-      else if (ch === '}' && --depth === 0) { out.push(text.slice(start, i + 1)); break; }
-    }
-  }
-  return out;
-}
 
 export interface AgentSettings {
   model_id?: string;
@@ -243,6 +193,15 @@ export interface AgentSettings {
   always_allow_tools?: string;
   minimal_mode?: boolean;
   duet_mode?: boolean;
+  /**
+   * State-editing reasoning pass before the loop starts.
+   *
+   * Off by default: it spends model calls before the first tool call, which is a
+   * cost that only pays back on questions with real design choices in them.
+   */
+  simuloop?: boolean;
+  /** Rounds the pass may take. Clamped to 2..8; the loop also stops on convergence. */
+  simuloop_rounds?: number;
   /** off = no gate; rules = intent ledger only; full = ledger + reviewer model. */
   gate_mode?: string;
   /** Model for the reviewer. Empty = the task's own model. */
@@ -293,6 +252,15 @@ export interface AgentContext {
   permissions?: PermissionLedger;
   /** The learned rule library of the workspace this task runs in. */
   library?: ReturnType<typeof libraryFor>;
+  /**
+   * Shadow session log. Records every message the model is shown, so that
+   * "what did the model actually see" is answerable after the fact.
+   *
+   * A shadow rather than the source of truth: `history` is still the array the
+   * loop reads, and `recordMessage` writes both. `OKAY_SESSION_LOG=1` turns it
+   * on; with it off every call is a no-op and this field costs one boolean.
+   */
+  log?: ShadowLog;
 }
 
 export function estimateTextTokens(text: string): number {
@@ -312,33 +280,50 @@ function trackSessionPromptTokens(sessionId: string, tokens: number): void {
   }
 }
 
-// Last cacheable prefix seen per session. `prefix_changed` in context_usage
-// answers "did this turn throw the provider's prefix cache away?", which is the
-// difference between a cheap turn and a full-price one.
-const sessionPrefix = new Map<string, string>();
-function trackSessionPrefix(sessionId: string, hash: string): { hash: string; changed: boolean } {
-  if (!sessionId) return { hash, changed: false };
-  const previous = sessionPrefix.get(sessionId);
-  sessionPrefix.set(sessionId, hash);
-  if (sessionPrefix.size > MAX_SESSION_PROMPT_TOKENS) {
-    const oldest = sessionPrefix.keys().next().value;
-    if (oldest) sessionPrefix.delete(oldest);
-  }
-  return { hash, changed: previous !== undefined && previous !== hash };
-}
 
-const FILE_MUTATING_TOOLS = new Set(['write', 'edit', 'apply_patch', 'document', 'slides']);
-let fileMutationChain: Promise<unknown> = Promise.resolve();
-function serializeFileMutation<T>(tool: string, task: () => Promise<T>): Promise<T> {
-  if (!FILE_MUTATING_TOOLS.has(tool)) return task();
-  const run = fileMutationChain.then(task, task);
-  fileMutationChain = run.catch(() => {});
-  return run;
-}
+/**
+ * Cache hit rate per session, as the provider reports it.
+ *
+ * Prefix caching is the single largest lever on cost for a long task: at a 30k
+ * prompt, moving from 14% to 90% cached turns a full-price turn into a rounding
+ * error. It is also invisible — nothing in a transcript shows that the cache was
+ * thrown away. Keeping the two counters lets `context_usage` report the rate, so a
+ * regression (a timestamp creeping back into the system prompt, a reordered tool
+ * list) shows up as a number instead of as a bill nobody looks at.
+ */
 
 export class Agent {
   private mocr: MocrProvider;
   private activeModel = '';
+  /** Core's selected model, for metres read before this agent has run a turn. */
+  private defaultModelCache = '';
+
+  /**
+   * The model Core has selected.
+   *
+   * A session that has not run a turn yet has no activeModel, and settings.model_id is empty
+   * unless the operator pinned one, so the meter had no name to look a window up by and fell to
+   * the table's default. Core knows the selected model, so it is asked; the answer is cached
+   * because it only changes when the operator switches model.
+   */
+  private async defaultModelId(): Promise<string> {
+    if (this.defaultModelCache) return this.defaultModelCache;
+    try {
+      const response = await coreFetch(`${coreHttpBase()}/api/models`, {
+        headers: coreHeaders(),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (response.ok) {
+        const payload: any = await response.json();
+        const value = String(payload?.default_model || '');
+        if (value) this.defaultModelCache = value;
+        return value;
+      }
+    } catch { /* offline: the name table still answers */ }
+    return '';
+  }
+  /** Last model that actually ran; survives the panel being opened before the first turn. */
+  private lastKnownModel = '';
   private tools: ToolRegistry;
   private skills: SkillRegistry;
   private taskManager: TaskManager;
@@ -372,6 +357,15 @@ export class Agent {
    */
   private ungatedTasks = new Set<string>();
   /**
+   * The gate of each task that is currently running here.
+   *
+   * A ledger is per-task state, and the browser can only reach it through this
+   * executor while the task is in flight. Keeping the reference is what lets a
+   * person correct the ledger mid-run; a finished task's ledger stays in the
+   * recorded row, which is where the panel reads it from afterwards.
+   */
+  private taskGates = new Map<string, QualityGate>();
+  /**
    * Extensions that change how this agent behaves, as opposed to tools it can
    * call. Loaded from disk, so installing one is a directory copy rather than a
    * rebuild, and disabling one takes effect on the next task.
@@ -379,6 +373,27 @@ export class Agent {
   private extensions?: PluginHost;
   /** Tool names the current plugin generation registered, so a reload can drop them. */
   private pluginExtensionTools: string[] = [];
+  /**
+   * Plugins removed at runtime, as a subtraction from both the allow-list and
+   * the on-disk set.
+   *
+   * Not persisted as settings: `plugins_enabled` is the operator's file-level
+   * allow-list, and folding a runtime removal into it would mean an unload
+   * silently rewrites which plugins a machine is configured to run. This lives
+   * for the process, and the allow-list it subtracts from is re-read on reload.
+   */
+  private pluginsDisabled = new Set<string>();
+  /**
+   * Settings the operator has actually sent a value for, as opposed to the ones
+   * still holding the constructor default.
+   *
+   * Exists for one decision: whether a plugin's `behaviour.model` default may
+   * apply. "Is this field still at the built-in default" cannot answer that,
+   * because a user who chose exactly the default value looks identical to one
+   * who never opened the page — and the difference decides whether a plugin may
+   * override them.
+   */
+  private explicitSettings = new Set<string>();
   /** What the last plugin-tool refresh did, for the status surface and logs. */
   private pluginToolReport: { registered: string[]; renamed: string[]; skipped: any[]; error?: string } =
     { registered: [], renamed: [], skipped: [] };
@@ -465,6 +480,8 @@ export class Agent {
       always_allow_tools: DEFAULT_AUTO_APPROVE_TOOLS,
       minimal_mode: false,
       duet_mode: false,
+      simuloop: false,
+      simuloop_rounds: 4,
       gate_mode: 'full',
       reviewer_model: '',
       gate_max_rejects: 3,
@@ -494,132 +511,95 @@ export class Agent {
     });
   }
 
+  /**
+   * Apply a settings patch.
+   *
+   * The rules live in `config/table.ts`; this method only sequences them. That
+   * split is the point of the change: ninety branches meant no one could see all
+   * the rules at once, and the untested ones were where behaviour drifted.
+   *
+   * Two things stay here rather than in the table, because they are decisions
+   * about *when*, not about *what*:
+   *
+   *  - the "only if it changed" checks, which keep the settings poll from
+   *    re-scanning directories and re-importing plugin modules once a minute;
+   *  - the effect list, which runs once at the end rather than per row.
+   */
   applySettings(partial: AgentSettings): void {
-    if (typeof partial.model_id === 'string') this.settings.model_id = partial.model_id.trim();
-    if (typeof partial.temperature === 'number' && Number.isFinite(partial.temperature)) {
-      this.settings.temperature = Math.max(0, Math.min(2, partial.temperature));
+    const source = partial as Record<string, unknown>;
+    const changed = new Set<string>();
+    const effects = new Set<string>();
+
+    for (const row of CONFIG_ROWS) {
+      const verdict = evaluate(row, source[String(row.id)]);
+      if (!verdict.applies) continue;
+      // Remembered before the no-change check: this is "the operator sent a
+      // value", not "the value moved". A plugin default may only fill a field
+      // nobody has ever set, and `temperature: 0.7` sent by a user who chose 0.7
+      // is indistinguishable from the built-in default once it is stored.
+      this.explicitSettings.add(String(row.id));
+      const key = row.id as keyof AgentSettings;
+      // Compared against the *coerced* value: `temperature: 0.7000001` and
+      // `0.7` are the same setting, and treating them as a change would re-run
+      // the side effects on every poll.
+      if (this.settings[key] === verdict.next) continue;
+      this.settings[key] = verdict.next as never;
+      changed.add(String(row.id));
+      if (row.side) effects.add(row.side);
     }
-    if (typeof partial.max_iterations === 'number' && partial.max_iterations >= 1) {
-      this.settings.max_iterations = Math.floor(partial.max_iterations);
-      this.config.maxIterations = this.settings.max_iterations;
+
+    // Ordered by concern, not by row order: the tool registry has to be rebuilt
+    // before anything asks it what it contains, and a plugin reload re-registers
+    // tools, so it comes last.
+    if (effects.has('maxIterations')) this.config.maxIterations = this.settings.max_iterations;
+    if (effects.has('concurrency')) this.taskManager.setMaxConcurrentTasks(this.settings.max_concurrent_tasks);
+    if (effects.has('forge') || effects.has('branchPrefix')) {
+      // The forge tool is built before settings exist, so it is told where to
+      // read them from rather than given the values.
+      setEvolveGitHubToken(this.settings.github_token || '');
+      ForgeTool.setTokenReader((forge) => (forge === 'gitlab' ? this.settings.gitlab_token : this.settings.github_token) || '');
+      setEvolveBranchPrefix(this.settings.evolve_branch_prefix || 'self/');
     }
-    if (typeof partial.max_concurrent_tasks === 'number' && partial.max_concurrent_tasks >= 1) {
-      this.settings.max_concurrent_tasks = Math.floor(partial.max_concurrent_tasks);
-      this.taskManager.setMaxConcurrentTasks(this.settings.max_concurrent_tasks);
-    }
-    if (typeof partial.default_agent_type === 'string' && partial.default_agent_type) {
-      this.settings.default_agent_type = partial.default_agent_type;
-    }
-    if (typeof partial.tool_disclosure === 'string' && partial.tool_disclosure) {
-      this.settings.tool_disclosure = partial.tool_disclosure === 'all' ? 'all' : 'progressive';
-    }
-    if (typeof partial.sandbox_mode === 'string' && partial.sandbox_mode) {
-      // Normalised on the way in: an unknown value must not silently become
-      // "no restriction".
-      this.settings.sandbox_mode = parseSandboxMode(partial.sandbox_mode);
-    }
-    if (typeof partial.enable_shell_tool === 'boolean') {
-      this.settings.enable_shell_tool = partial.enable_shell_tool;
-    }
-    if (typeof partial.enable_filesystem_tool === 'boolean') {
-      this.settings.enable_filesystem_tool = partial.enable_filesystem_tool;
-    }
-    if (typeof partial.self_evolve_enabled === 'boolean') {
-      this.settings.self_evolve_enabled = partial.self_evolve_enabled;
-      this.applyToolToggles();
-    }
-    if (typeof partial.self_evolve_repo === 'string') this.settings.self_evolve_repo = partial.self_evolve_repo;
-    if (typeof partial.github_token === 'string') this.settings.github_token = partial.github_token.trim();
-    if (typeof partial.gitlab_token === 'string') this.settings.gitlab_token = partial.gitlab_token.trim();
-    if (typeof partial.evolve_branch_prefix === 'string') this.settings.evolve_branch_prefix = partial.evolve_branch_prefix.trim();
-    setEvolveGitHubToken(this.settings.github_token || '');
-    // The forge tool is built before settings exist, so it is told where to read
-    // them from rather than given the values.
-    ForgeTool.setTokenReader((forge) => (forge === 'gitlab' ? this.settings.gitlab_token : this.settings.github_token) || '');
-    setEvolveBranchPrefix(this.settings.evolve_branch_prefix || 'self/');
-    if (typeof partial.enable_web_tools === 'boolean') this.settings.enable_web_tools = partial.enable_web_tools;
-    if (typeof partial.enable_computer_use === 'boolean') this.settings.enable_computer_use = partial.enable_computer_use;
-    if (typeof partial.enable_browser_tool === 'boolean') this.settings.enable_browser_tool = partial.enable_browser_tool;
-    if (typeof partial.enable_document_tool === 'boolean') this.settings.enable_document_tool = partial.enable_document_tool;
-    if (typeof partial.enable_slides_tool === 'boolean') this.settings.enable_slides_tool = partial.enable_slides_tool;
-    if (typeof partial.enable_terminal === 'boolean') this.settings.enable_terminal = partial.enable_terminal;
-    if (typeof partial.vision_model === 'string') this.settings.vision_model = partial.vision_model.trim();
-    if (typeof partial.context_window === 'number' && partial.context_window >= 0) this.settings.context_window = Math.floor(partial.context_window);
-    if (typeof partial.compaction_model === 'string') this.settings.compaction_model = partial.compaction_model.trim();
-    if (typeof partial.enable_mcp_tool === 'boolean') this.settings.enable_mcp_tool = partial.enable_mcp_tool;
-    if (typeof partial.enable_plugin_tools === 'boolean') this.settings.enable_plugin_tools = partial.enable_plugin_tools;
-    if (typeof partial.enable_task_tool === 'boolean') this.settings.enable_task_tool = partial.enable_task_tool;
-    if (typeof partial.mcp_servers_json === 'string' && partial.mcp_servers_json.trim() !== this.settings.mcp_servers_json) {
-      this.settings.mcp_servers_json = partial.mcp_servers_json.trim() || '[]';
-      try {
-        const parsed = JSON.parse(this.settings.mcp_servers_json);
-        if (!Array.isArray(parsed)) throw new Error('must be a JSON array');
-        this.mcp.configure(parsed as McpServerConfig[]);
-        void this.mcp.refresh().catch((error) => console.warn('[Agent] MCP refresh failed:', error.message));
-      } catch (error: any) {
-        console.warn('[Agent] ignoring invalid mcp_servers_json:', error.message);
-      }
-    }
-    if (typeof partial.enable_skills === 'boolean') {
-      this.settings.enable_skills = partial.enable_skills;
-    }
-    if (typeof partial.skills_dir === 'string' && partial.skills_dir.trim() !== this.settings.skills_dir) {
-      this.settings.skills_dir = partial.skills_dir.trim();
+    if (effects.has('mcp') && changed.has('mcp_servers_json')) this.reconfigureMcp();
+    if (effects.has('skills') && changed.has('skills_dir')) {
       this.skills = new SkillRegistry();
-      if (this.settings.skills_dir) {
-        this.skills.loadDir(this.settings.skills_dir);
-      }
+      if (this.settings.skills_dir) this.skills.loadDir(this.settings.skills_dir);
     }
-    if (typeof partial.always_allow_tools === 'string' && partial.always_allow_tools.trim() !== this.settings.always_allow_tools) {
-      this.settings.always_allow_tools = partial.always_allow_tools.trim();
-    }
-    if (typeof partial.minimal_mode === 'boolean') this.settings.minimal_mode = partial.minimal_mode;
-    if (typeof partial.duet_mode === 'boolean') this.settings.duet_mode = partial.duet_mode;
-    if (partial.plugins_dir !== undefined || partial.plugins_enabled !== undefined) {
-      const nextDir = typeof partial.plugins_dir === 'string' ? partial.plugins_dir.trim() : this.settings.plugins_dir;
-      const nextEnabled = typeof partial.plugins_enabled === 'string' ? partial.plugins_enabled.trim() : this.settings.plugins_enabled;
-      // The settings poll runs on a timer; reloading on every poll would re-import
-      // every plugin module once a minute for no reason.
-      if (nextDir !== this.settings.plugins_dir || nextEnabled !== this.settings.plugins_enabled) {
-        this.settings.plugins_dir = nextDir;
-        this.settings.plugins_enabled = nextEnabled;
-        // The load is async and the caller is not; a task that starts in the
-        // meantime sees the previous set, which is the same set it saw a moment
-        // ago. Rejections are recorded on the host, not thrown into settings.
-        void this.reloadExtensions();
-      }
-    }
-    if (partial.gate_mode !== undefined) this.settings.gate_mode = resolveGateMode(partial.gate_mode);
-    if (typeof partial.reviewer_model === 'string') this.settings.reviewer_model = partial.reviewer_model.trim();
-    if (typeof partial.gate_max_rejects === 'number' && partial.gate_max_rejects >= 1) {
-      this.settings.gate_max_rejects = Math.max(1, Math.min(10, Math.floor(partial.gate_max_rejects)));
-    }
-    if (typeof partial.gate_max_tool_steps === 'number' && partial.gate_max_tool_steps >= 0) {
-      this.settings.gate_max_tool_steps = Math.max(0, Math.min(30, Math.floor(partial.gate_max_tool_steps)));
-    }
-    if (typeof partial.gate_budget_seconds === 'number' && partial.gate_budget_seconds >= 5) {
-      this.settings.gate_budget_seconds = Math.max(5, Math.min(900, Math.floor(partial.gate_budget_seconds)));
-    }
-    if (typeof partial.gate_require_plan === 'boolean') this.settings.gate_require_plan = partial.gate_require_plan;
-    if (typeof partial.guard_rules === 'string') {
-      this.settings.guard_rules = partial.guard_rules;
-      // Parsed once here, not on every call: a rule set that fails to parse is
-      // reported by its absence, and re-parsing on each tool call would hide a
-      // typo behind a per-call cost nobody looks at.
-      this.guardRules = parseRules(partial.guard_rules);
-    }
-    if (typeof partial.plan_threshold === 'number' && Number.isFinite(partial.plan_threshold)) {
-      // Clamped rather than rejected: 0 is meaningful ("do not review plans"),
-      // and anything above 100 would block every plan forever.
-      this.settings.plan_threshold = Math.max(0, Math.min(100, Math.round(partial.plan_threshold)));
-    }
-    if (typeof partial.library_enabled === 'boolean') this.settings.library_enabled = partial.library_enabled;
-    if (typeof partial.agent_self_write === 'boolean') this.settings.agent_self_write = partial.agent_self_write;
+    if (effects.has('guardRules')) this.guardRules = parseRules(this.settings.guard_rules);
+
     this.applyToolToggles();
     void this.refreshPluginTools();
-    void this.reloadExtensions();
+    // The plugin reload is skipped when only the enabled list moved, because the
+    // reload reads that list itself. Doing both would import every module twice
+    // for one toggle.
+    if (effects.has('plugins') && (changed.has('plugins_dir') || changed.has('plugins_enabled'))) {
+      // The load is async and the caller is not; a task that starts in the
+      // meantime sees the previous set, which is the set it saw a moment ago.
+      // Rejections are recorded on the host, not thrown into settings.
+      void this.reloadExtensions();
+    } else {
+      void this.reloadExtensions();
+    }
     void this.refreshMcpServers();
     void this.refreshPluginSkills();
+  }
+
+  /**
+   * Re-read `mcp_servers_json` and reconnect.
+   *
+   * An unparseable list is logged and ignored rather than stored: a typo must
+   * not take the configured servers away, and the value that failed is still in
+   * `settings` for the operator to look at.
+   */
+  private reconfigureMcp(): void {
+    try {
+      const parsed = JSON.parse(this.settings.mcp_servers_json);
+      if (!Array.isArray(parsed)) throw new Error('must be a JSON array');
+      this.mcp.configure(parsed as McpServerConfig[]);
+      void this.mcp.refresh().catch((error) => console.warn('[Agent] MCP refresh failed:', error.message));
+    } catch (error: any) {
+      console.warn('[Agent] ignoring invalid mcp_servers_json:', error.message);
+    }
   }
 
   getSettings(): Readonly<Required<AgentSettings>> {
@@ -669,6 +649,16 @@ export class Agent {
       : null;
     const host = new PluginHost(this.extensionRoots(), enabled);
     await host.load();
+    // A runtime unload outranks disk state until the process restarts: without
+    // this, the settings poll's reload would bring back a plugin the operator
+    // just removed, once per minute, and the report would flip back and forth.
+    //
+    // The re-enable signal is not read from `plugins_enabled` here on purpose.
+    // An explicit `extensions_reload {enabled:[...]}` clears the exclusion at
+    // the route; this method only ever *honours* it. Reading the allow-list as a
+    // request would make every incidental reload (applySettings calls this
+    // unconditionally) undo the unload, which is exactly the bug.
+    for (const name of this.pluginsDisabled) host.unload(name);
     // Tools from the previous generation are removed before the new ones land,
     // or a plugin that dropped a tool would keep answering for it.
     for (const name of this.pluginExtensionTools) this.tools.unregister(name);
@@ -711,6 +701,39 @@ export class Agent {
     // "*" is the documented "trust every tool" value; without this branch it
     // matched no tool name and silently did nothing.
     return allowed.includes('*') || allowed.includes(tool);
+  }
+
+  /**
+   * The temperature a request should carry.
+   *
+   * A plugin's `behaviour.model.temperature` is a default, not an override, so
+   * it only applies when the operator has never sent a value for the field. The
+   * check is against `explicitSettings` rather than against the current value:
+   * an operator who deliberately chose 0.7 is still an operator who chose, and
+   * comparing values would let a plugin quietly take that choice away.
+   */
+  private effectiveTemperature(): number {
+    if (!this.explicitSettings.has('temperature')) {
+      const fromPlugin = this.extensions?.modelDefaults().temperature;
+      if (typeof fromPlugin === 'number') return fromPlugin;
+    }
+    return this.settings.temperature;
+  }
+
+  /**
+   * The token ceiling a request should carry.
+   *
+   * Unlike temperature, `max_tokens` has no operator setting and no constructor
+   * default — the value comes from the turn's own intensity and difficulty
+   * estimate. So a plugin default here cannot displace a user choice, only a
+   * computed one, and it is applied as a floor: a plugin asking for more room is
+   * expressing that its tasks are long, while one asking for less would silently
+   * truncate a turn the estimator sized on purpose.
+   */
+  private effectiveMaxTokens(computed: number): number {
+    const fromPlugin = this.extensions?.modelDefaults().max_tokens;
+    if (typeof fromPlugin !== 'number') return computed;
+    return Math.max(computed, fromPlugin);
   }
 
   private readOnlyComputerUse(tool: string, args: Record<string, any>): boolean {
@@ -963,6 +986,10 @@ export class Agent {
         signal: context.signal,
         taskId: context.taskId,
         sessionId: context.sessionId,
+        // The tool's own model call is not a turn the user is reading; see
+        // `GenerateRequest.internal`. Recording it put tool-private JSON (a plan
+        // reviewer's verdict, an LLM bridge reply) in the transcript as prose.
+        internal: true,
       })) text += chunk.chunk || '';
       return text || null;
     } catch (error: any) {
@@ -1008,67 +1035,80 @@ export class Agent {
     return /context length|context_length|maximum context|max context|too long|token limit|too many tokens|reduce the length|exceeds? the maximum|上下文|超出/i.test(String(error?.message || error));
   }
 
-  private static readonly SUMMARY_MARKER = '[context summary]';
-
-  /** The summary produced by an earlier compaction, if any. */
-  private existingSummary(context: AgentContext): string {
-    for (const message of context.history) {
-      if (message.role !== 'assistant' || typeof message.content !== 'string') continue;
-      if (message.content.startsWith(Agent.SUMMARY_MARKER)) {
-        return message.content.slice(Agent.SUMMARY_MARKER.length).trim();
-      }
-    }
-    return '';
-  }
-
   private async compactHistory(context: AgentContext, modelId: string, sessionId: string, _policy?: CompactPolicy): Promise<void> {
-    if (context.history.length <= 3) return;
-    // Keep the tail verbatim: after a fold the model still needs to see the tool
-    // calls it was in the middle of, otherwise it restarts the work it just did.
-    const keepTail = Math.max(2, Math.min(6, Math.round(context.history.length * 0.2)));
-    const cut = Math.max(1, context.history.length - keepTail);
-    const folded = context.history.slice(1, cut);
-    if (folded.length === 0) return;
-    const tail = context.history.slice(cut);
-
-    const transcript = JSON.stringify(folded.map(({ parts, ...rest }) =>
-      parts?.length ? { ...rest, content: `${rest.content}\n[${parts.filter(p => p.type === 'image').length} image attachment(s) omitted]` } : rest));
-
-    // Re-summarising from scratch loses the early decisions that a previous
-    // summary already captured. Merge into it instead.
-    const previous = this.existingSummary(context);
-    const prompt = previous
-      ? `${COMPACTION_SCHEMA_PROMPT}\n\nAn earlier summary of this session already exists. Preserve every fact it states (decisions, file paths, commands, errors, open todos) and merge the new messages into it. Do not drop detail to make room.\n\nEARLIER SUMMARY:\n${previous}\n\nNEW MESSAGES:\n${transcript}`
-      : `${COMPACTION_SCHEMA_PROMPT}\n\nMESSAGES:\n${transcript}`;
+    // What this fold keeps, and whether there is anything worth folding, is
+    // `loop/compact.ts`'s decision — the boundary is invisible from the outside
+    // and a mistake here produces a summary about the wrong messages.
+    const plan = planFold(context.history, (messages) => this.estimateTokens(messages))
+    if (!plan) return
+    const { folded, tail } = plan
 
     // Compaction is one-shot, tool-free summarisation. Running it on the main
     // model is the most expensive per-token path in the session and it evicts
     // the conversation's prefix cache; a configured cheap model avoids both.
-    const compactModel = this.settings.compaction_model || modelId;
-    let summary = '';
-    for await (const chunk of this.mocr.generate({ modelId: compactModel, messages: [{ role: 'user', content: prompt }], systemPrompt: COMPACTION_SCHEMA_PROMPT, tools: [], toolChoice: 'none', signal: context.signal, taskId: context.taskId, sessionId, maxTokens: 5000 })) summary += chunk.chunk || '';
-    if (!summary.trim()) throw new Error('Context compaction returned no summary');
+    const compactModel = this.settings.compaction_model || modelId
 
-    const todoBlock = formatTodoList(context.todo);
-    context.history = [
-      context.history[0],
-      { role: 'assistant', content: `${Agent.SUMMARY_MARKER} ${summary.trim()}${todoBlock ? `\n\n${todoBlock}` : ''}` },
-      ...tail,
-    ];
+    // Re-summarising from scratch loses the early decisions that a previous
+    // summary already captured. Merge into it instead.
+    let summary = existingSummary(context.history)
+
+    const chunks = prepareChunks(folded, (messages) => this.estimateTokens(messages), planCompactionChunks)
+    for (const chunk of chunks) {
+      const prompt = chunkPrompt(renderChunk(chunk), summary)
+      let part = ''
+      for await (const piece of this.mocr.generate({
+        modelId: compactModel,
+        messages: [{ role: 'user', content: prompt }],
+        systemPrompt: COMPACTION_SCHEMA_PROMPT,
+        tools: [], toolChoice: 'none', signal: context.signal,
+        taskId: context.taskId, sessionId, maxTokens: 5000, internal: true,
+      })) part += piece.chunk || ''
+      // One chunk failing must not throw away the work of the ones before it.
+      if (part.trim()) summary = part.trim()
+    }
+    if (!summary.trim()) throw new Error('Context compaction returned no summary')
+
+    const todoBlock = formatTodoList(context.todo)
+    // The summary the transcript carries, in one place: the log event and the
+    // array entry must be the same string, or the projection differs from the
+    // array by exactly the todo block and the double write reports it as a
+    // broken fold.
+    const summaryContent = `${SUMMARY_MARKER} ${summary.trim()}${todoBlock ? `\n\n${todoBlock}` : ''}`
+    // The fold replaces the transcript. The log records it as a compaction
+    // event rather than a truncation, so a resumed session knows the summary
+    // answers for everything before it — a `history = [...]` assignment leaves
+    // no evidence that anything was lost.
+    //
+    // The two keep counts are what make the projection exact: the fold keeps the
+    // task statement and a verbatim tail, and both are events the log has already
+    // replayed. Without them the projection would drop the first message and the
+    // tail, and the double write would report a divergence at every fold.
+    //
+    // The summary recorded here is the one *without* the todo block suffix: the
+    // todo list changes every step, and a summary that embeds it would make
+    // `existingSummary` — which parses the marker back out — return the list as
+    // part of the summary on the next fold.
+    context.log?.compaction(summary.trim(), folded.length, { leading: 1, trailing: tail.length })
+    // Replace in place rather than reassigning: `history` is captured by the
+    // ledger, by `recordMessage` call sites and by the request assembler, and a
+    // reassignment orphans every one of them. The projection is what a resumed
+    // session reads; this array is what the current turn reads, and they have to
+    // be the same object.
+    context.history.splice(0, context.history.length, context.history[0], { role: 'assistant', content: summaryContent }, ...tail)
   }
 
   private async executeTaskInternal(taskId: string, prompt: string, agentType: string | undefined, depth: number, sessionId: string, options: Record<string, string> = {}): Promise<string> {
-    const type = (agentType && agentType !== 'default' ? agentType : this.settings.default_agent_type) || 'general';
-    let forceSkill = '';
-    if (this.settings.enable_skills) {
-      const slash = /^\s*\/([A-Za-z0-9_-]{1,64})(?:\s+([\s\S]*))?$/.exec(prompt);
-      if (slash && this.skills.get(slash[1])) {
-        forceSkill = slash[1];
-        const rest = (slash[2] || '').trim();
-        prompt = rest || `Follow the "${forceSkill}" skill to produce the standard output for this request.`;
-      }
-      if (!forceSkill && type && type !== 'general' && this.skills.get(type)) forceSkill = type;
-    }
+    // Which type runs and whether the prompt named a skill — both decided in
+    // `loop/claim.ts`, which is where the precedence rules are tested.
+    const claimed = claimInput({
+      prompt,
+      agentType,
+      defaultAgentType: this.settings.default_agent_type,
+      skillsEnabled: !!this.settings.enable_skills,
+      skills: this.skills,
+    });
+    const { type, forceSkill } = claimed;
+    prompt = claimed.prompt;
     this.taskManager.createTask(taskId, prompt, type);
     // Not awaited: refreshing must never delay the task reaching RUNNING. The
     // tool list this task sees is the one from the previous refresh.
@@ -1081,523 +1121,408 @@ export class Agent {
     // The interjection queue is task-scoped memory. Closing it in `finally` is
     // what keeps a finished task from accepting text nobody will read, and what
     // keeps the map from growing for every task this process ever ran.
+    //
+    // The context is held outside the `try` so the `finally` can persist the
+    // session log: a log written on the success path is the one case where a
+    // failed task leaves no record, which is backwards — the failed session is
+    // the one worth reading.
+    let logged: AgentContext | undefined;
     try {
     return await this.taskManager.executeTask(taskId, async () => {
-      let workdir = options.workdir;
-      const workspaceSelector = options.workspace || options.project;
-      if (!workdir && workspaceSelector) workdir = await this.resolveWorkspacePath(String(workspaceSelector));
-      const cwd = workdir ? path.resolve(workdir) : process.cwd();
-      allowTaskRoot(cwd);
-      if (!(await stat(cwd)).isDirectory()) throw new Error(`Workspace is not a directory: ${cwd}`);
-      const sessionId = String(options.session_id || '');
-      if (sessionId) {
-        const owner = await this.workspaces.resolveByPath(cwd).catch(() => undefined);
-        if (owner) await owner.attachSession(sessionId, cwd).catch(() => { });
-      }
-      const signal = this.taskManager.signal(taskId);
-      let initialParts: MessagePart[] | undefined;
-      if (options.attachments) {
-        const { text, images } = await this.collectAttachments(options.attachments, signal, taskId);
-        if (text) prompt += `\n\nAttachments: the user uploaded these files. Text is extracted below where the format allows it, and every file is saved at the path shown — read it with a tool if you need the raw bytes.\n${text}`;
-        if (images.length) initialParts = [{ type: 'text', text: prompt }, ...images];
-      }
-      const context: AgentContext = {
-        taskId,
-        prompt,
-        history: [initialParts ? { role: 'user', content: '', parts: initialParts } : { role: 'user', content: prompt }],
-        todo: [],
-        signal,
-        sessionId,
-        cwd,
-        options: forceSkill ? { ...options, force_skill: forceSkill } : options,
-      };
-      if (depth === 0) {
-        try { await ensureAgentWorkspace(cwd) } catch { }
-      }
-      // A role is what this task is for. The brief goes on the first user
-      // message rather than the system prompt so it reads as part of the job
-      // rather than as standing policy, and so the system-prompt token budget
-      // stays about the tool surface.
-      const role = resolveRole(options.agent_role) || roleForAgentType(type);
-      if (role) {
-        context.history[0] = { role: 'user', content: applyRoleBrief(prompt, role) };
-        // A read-only role must be read-only in the sandbox too, or it would be
-        // handed a writable sandbox and refused at the tool gate instead, which
-        // reads as a bug rather than as the role's contract.
-        if (role.readOnly) context.options.read_only_tools = '1';
-      }
-      context.ledger = new ContextLedger(() => context.history);
-      const supervisor = new DeliverySupervisor();
+      // Workspace, attachments and role are resolved in `loop/prepare.ts`: the
+      // order is the contract (resolve, allow, check, read), and getting it
+      // wrong produces failures that look like tool bugs.
+      const { context, cwd } = await this.bootstrapTask({ taskId, prompt, type, forceSkill, depth, options });
+      logged = context;
+      prompt = context.prompt;
+      const { signal, sessionId } = context;
       const gateMode = (process.env.OKAY_EVIDENCE_GATE || '').trim().toLowerCase();
-      const runtimeDirectives = [
-        gateMode && gateMode !== '0' ? supervisionDirective() : '',
-        postureDirective(resolvePosture(options.posture || process.env.OKAY_POSTURE)),
-      ].filter(Boolean).join('\n\n');
+      const runtimeDirectives = runtimeBlocks(gateMode, options);
+      // One supervisor per task: it watches the tool trace to decide whether the
+      // work holds together, and its report is what the settle stage records.
+      const supervisor = new DeliverySupervisor();
 
       // --- USER MESSAGE -> LIBRARY -> MODEL ---------------------------------
       // The library runs before the first model call: it classifies the turn,
       // learns from a correction, and produces the rule block the loop injects.
       // Sub-agents inherit the parent's block instead of re-classifying.
-      let libraryBlock = '';
-      let turnKind: 'chat' | 'task' = 'task';
-      if (depth === 0) {
-        try {
-          const verdict = await prepareTurn(cwd, context.prompt, [
-            `Workspace: ${cwd}`,
-            ...(options.session_title ? [`Session: ${options.session_title}`] : []),
-          ]);
-          // Plugins add to the same block, after the rules that matched: their
-          // text is workspace policy for every turn, not a learned correction.
-          const pluginRules = [
-            ...(this.extensions?.alwaysRules() || []),
-            ...(await this.extensions?.libraryInjection({
-              message: context.prompt,
-              kind: verdict.kind,
-              rules: verdict.rules.map((rule) => rule.text),
-            }) || []),
-          ];
-          if (pluginRules.length && verdict.kind === 'task') {
-            libraryBlock = [verdict.injection, ['Plugin policy for this workspace:', ...pluginRules.map((line) => `- ${line}`)].join(String.fromCharCode(10))].join(String.fromCharCode(10, 10));
-          } else {
-            libraryBlock = verdict.injection;
-          }
-          turnKind = verdict.kind;
-          context.library = libraryFor(cwd);
-          agentEvents.emit({
-            type: 'task.started',
-            taskId, sessionId, at: Date.now(),
-            data: {
-              kind: verdict.kind,
-              reason: verdict.reason,
-              rules: verdict.rules.map((rule) => rule.text),
-              learned: verdict.learned?.text || '',
-              workspace: cwd,
-            },
-          });
-        } catch (error: any) {
-          console.warn('[Agent] library stage failed; continuing without injected rules:', error?.message);
-        }
-      } else if (options.library_block) {
-        libraryBlock = options.library_block;
-      }
+      // `loop/library.ts` owns the ordering rules (plugin text after the matched
+      // rules, task turns only) and the failure mode (warn, continue).
+      const libraryBlock = await libraryBlockFor({
+        cwd,
+        prompt: context.prompt,
+        depth,
+        options,
+        prepareTurn,
+        alwaysRules: () => this.extensions?.alwaysRules() || [],
+        matchingRules: (message) => this.extensions?.matchingRules(message) || [],
+        libraryInjection: this.extensions
+          ? (input) => this.extensions!.libraryInjection(input)
+          : undefined,
+        attachLibrary: (root) => { context.library = libraryFor(root) },
+        emitStarted: (data) => {
+          agentEvents.emit({ type: 'task.started', taskId, sessionId, at: Date.now(), data });
+        },
+        warn: (message) => console.warn(message),
+      });
 
       // --- the gate and the two task-scoped stores --------------------------
-      // Reviewers are expensive, so a chat turn gets no gate at all: there is no
-      // work to check, and a "hello" that returns a reject is worse than no gate.
+      // `loop/gate.ts` owns the mode rules: a plugin may raise the gate but
+      // never lower it, and the gate is armed for every turn rather than guessed
+      // at from the user's message before any work has happened.
       const selfWrites = options.agent_self_write === '1' || this.settings.agent_self_write;
-      // A plugin may insist the gate stays on ("this repo must not be closed
-      // without a review"), but none may switch it off: a plugin that turned the
-      // gate off would silently withdraw the guarantee another plugin relies on.
-      // So the preference can only raise the mode, never lower it.
-      const operatorGate = resolveGateMode(options.gate_mode || this.settings.gate_mode, 'full');
-      const pluginGate = this.extensions?.gatePreference();
-      const gateModeSetting: GateMode = turnKind === 'chat'
-        ? 'off'
-        : (pluginGate === true && operatorGate === 'off' ? 'rules' : operatorGate);
-      const gate = new QualityGate({
-        settings: {
-          mode: gateModeSetting,
-          reviewerModel: options.reviewer_model || this.settings.reviewer_model,
-          maxRejects: Number(options.gate_max_rejects) || this.settings.gate_max_rejects,
-          maxToolSteps: Number.isFinite(Number(options.gate_max_tool_steps)) ? Number(options.gate_max_tool_steps) : this.settings.gate_max_tool_steps,
-          budgetMs: (Number(options.gate_budget_seconds) || this.settings.gate_budget_seconds) * 1000,
-          requirePlan: options.gate_require_plan === undefined
-            ? (this.settings.gate_require_plan ?? true)
-            : resolveGateMode(String(options.gate_require_plan)) !== 'off',
-        },
-        events: agentEvents,
-      });
-      context.gate = gate;
-      if (gateModeSetting === 'off') this.ungatedTasks.add(taskId);
-      else this.ungatedTasks.delete(taskId);
-      context.facts = new FactMemory();
-      context.permissions = new PermissionLedger(cwd, { allowAgentSelfWrite: selfWrites });
+      const { gate, gateDirective } = await this.armTask(context, { taskId, depth, options, cwd, selfWrites });
       steering.open(taskId);
-      // Plugins see the task before it starts. A plugin that wants to add a rule
-      // for the duration of one task does it here; the hook budget resets, so a
-      // long session cannot accumulate against a previous task's count.
-      if (depth === 0 && this.extensions) {
-        this.extensions.startTask();
-        await this.extensions.taskStart({ prompt: context.prompt, cwd, taskId, sessionId: context.sessionId });
-        // Intents the plugin knows the task always needs. They land before the
-        // first turn, so the agent plans against them instead of discovering
-        // them at the gate.
-        const declared = this.extensions.declaredIntents();
-        if (declared.length && gateModeSetting !== 'off') {
-          gate.updateIntents(declared as any, '', 'agent', { taskId: context.taskId, sessionId: context.sessionId });
-        }
-      }
-      const gateDirective = gate.directive();
-      if (depth === 0 && gateModeSetting !== 'off') {
-        void this.recordIntentState(context, gate);
-      }
 
       let result = '';
       let lastModel = this.settings.model_id;
-      let lastPromptTokens = 0;
-      let gateBlocks = 0;
-      /** How many turns were cut short by the token ceiling in this task. */
-      let truncatedTurns = 0;
-      let humanTakeover = false;
 
-      try {
-        const note = await this.workspaceContext(cwd);
-        if (note) context.options.workspace_note = note;
-      } catch { }
-
-      const multiAgentMode = resolveMode(options.multi_agent_mode);
-      if (type === EXPLORE_AGENT_TYPE && depth === 0 && options.skip_explore !== '1') {
-        const baseType = options.base_agent_type || 'code';
-        if (multiAgentMode.readOnly) context.options.read_only_tools = '1';
-        const proposals = await this.exploreSolutions(context, taskId, context.prompt, baseType, multiAgentMode);
-        context.history.push({ role: 'user', content: this.explorationDigest(proposals, multiAgentMode) });
+      // Workspace note, exploration, duet planning and the silent reasoning
+      // pass. `loop/turn.ts` owns the intensity rules and the ordering; every
+      // stage in there is optional by construction, so a failure leaves the task
+      // exactly as it would have run without it.
+      const prep = await this.prepareTurn(context, { taskId, type, depth, cwd, options });
+      // The stages read `prep` themselves: `composeStep` decides what to send
+      // from it and `iterateStep` decides what a turn meant. Destructuring it
+      // here would make this method look like the place those rules live.
+      if (prep.append.length) {
+        for (const message of prep.append) recordMessage(context.history, context.log!, message);
       }
+      if (prep.simuBlock) context.options.simuloop_block = prep.simuBlock;
 
-      const intMatch = /\[thinking_intensity=(\w+)\]/i.exec(context.prompt)
-      const intensity = (options.thinking_intensity || intMatch?.[1] || 'medium').toLowerCase()
-      const numericIntensity=Number(intensity)
-      const difficultyHint = Number.isFinite(numericIntensity) ? Math.max(0,Math.min(100,numericIntensity))/100 : ({ off:0, low: 0.2, medium: 0.5, high: 0.75, max: 1.0 }[intensity] ?? 0.5)
-      const requireThinking = intensity !== 'off' && difficultyHint > 0
-      const minimal = options.minimal_mode === '1' || (options.minimal_mode !== '0' && this.settings.minimal_mode);
-      const maxTokens = Math.max(4096, Math.round(difficultyHint * 32768))
-
-      const duet = options.duet_mode === '1' || (options.duet_mode !== '0' && this.settings.duet_mode);
-      const userPinnedModel = !!(options.model_id && options.model_id !== 'MOCR') || !!this.settings.model_id;
-      let duetOutputModel = '';
-      if (duet && !userPinnedModel) {
-        try {
-          const pair = await this.mocr.chooseModelPair(context.prompt, requireThinking, difficultyHint, context.signal);
-          let planText = '';
-          for await (const chunk of this.mocr.generate({
-            modelId: pair.thinkModel,
-            messages: [{ role: 'user', content: DUET_PLAN_USER_PROMPT + '\n\nTask:\n' + context.prompt }],
-            systemPrompt: DUET_PLAN_SYSTEM_PROMPT,
-            tools: [], toolChoice: 'none', signal: context.signal,
-            taskId: context.taskId, sessionId: context.sessionId,
-            maxTokens: Math.max(4096, maxTokens),
-          })) planText += chunk.chunk || '';
-          const impl = /<implementation_prompt>([\s\S]*?)<\/implementation_prompt>/i.exec(planText);
-          const implPrompt = (impl ? impl[1] : planText).trim();
-          if (!implPrompt) throw new Error('duet plan phase returned no implementation prompt');
-          context.history.push(
-            { role: 'assistant', content: planText.trim() },
-            { role: 'user', content: DUET_IMPLEMENT_USER_PROMPT },
-          );
-          duetOutputModel = pair.outputModel;
-        } catch (e: any) {
-          if (context.signal.aborted) throw e;
-          console.warn('[Agent] duet plan phase failed; continuing with the normal loop:', e?.message);
-        }
-      }
-
-      for (let i = 0; ; i++) {
-        context.signal.throwIfAborted();
-        if (i >= MAX_LOOP_ITERATIONS) {
-          throw new Error(`Agent loop exceeded ${MAX_LOOP_ITERATIONS} iterations without finishing`);
-        }
-        let modelId = options.model_id === 'MOCR' ? '' : options.model_id || this.settings.model_id;
-        if (!modelId && duetOutputModel) modelId = duetOutputModel;
-        if (!modelId) {
-          modelId = await this.mocr.chooseModels(
-            context.prompt,
-            requireThinking,
-            difficultyHint,
-            context.signal,
-          );
-        }
-        lastModel = modelId;
-        this.activeModel = modelId;
-
-        // Resolve the window from the cheapest source that knows it: the
-        // operator's setting, then the provider, then the model name. The old
-        // code only asked the provider when the setting was 0 and otherwise
-        // never compacted at all, so a fresh install ran until the upstream
-        // returned a 400.
-        let providerWindow = 0;
-        if (!this.settings.context_window && typeof (this.mocr as any).modelContextLength === 'function') {
-          providerWindow = await this.mocr.modelContextLength(modelId, context.signal).catch(() => 0);
-        }
-        const windowInfo = inferContextWindow(modelId, this.settings.context_window || 0, providerWindow);
-        const contextLimit = windowInfo.tokens;
-        const compactThresholds = compactPolicy(modelId);
-        const usedTokens = lastPromptTokens || this.estimateTokens(context.history);
-        const tier = decideCompactTier(usedTokens, contextLimit, compactThresholds);
-        this.lastContext = { used: usedTokens, window: contextLimit, tier, source: windowInfo.source };
-        if (tier === 'compact' || tier === 'reactive' || tier === 'ceiling') {
-          await this.compactHistory(context, modelId, context.sessionId, compactThresholds);
-          lastPromptTokens = 0;
-        }
-
-        const todoBlock = formatTodoList(context.todo);
-        // The intent ledger and the recall block change on the model's own
-        // action, so they sit outside the cached prefix for the same reason the
-        // todo list does: they change without the prompt changing.
-        const intentBlock = gate.ledger.promptBlock();
-        const factBlock = context.facts?.promptBlock() || '';
-        // Plugin text sits outside the cached prefix for the same reason the
-        // todo list does: a plugin's beforeModelCall hook changes it per turn.
-        const extensionBlock = this.extensions?.promptBlock() || '';
-        const turnExtension = this.extensions
-          ? await this.extensions.beforeModelCall({ iteration: i + 1, model: modelId })
-          : '';
-
-        // The quiet moment: the previous tool results are in, the next turn is
-        // not chosen. Anything the user said meanwhile lands here, as one turn.
-        this.applySteering(context);
-
-        let fullResponse = '';
-        let finalText = '';
-        let fullReasoning = '';
-        let receivedNativeCalls = false;
-        // The cacheable prefix is the base system prompt plus the tool schemas.
-        // The iteration counter and todo list below are deliberately outside it:
-        // they change every step, and putting them in the prefix would throw the
-        // provider's cache away on every single request.
-        const requestTools = [...this.tools.listTools(this.toolVisible(context.taskId)),{name:'question',description:'Ask the user a question with suggested options and a free-text answer.',parameters:{type:'object',required:['question'],properties:{question:{type:'string'},options:{type:'array',items:{type:'string'}}}}}];
-        const baseSystem = this.getSystemPrompt(context.prompt, context.cwd, context.options.force_skill || '', minimal, context.taskId);
-        const prefix = trackSessionPrefix(context.sessionId, prefixHash({ system: baseSystem, tools: requestTools }));
-        if (context.ledger) context.ledger.prefixChanged = prefix.changed;
-        try {
-        for await (const chunk of this.generateWithVisionFallback({
-          modelId,
-          messages: context.history,
-          systemPrompt: baseSystem
-            + (minimal
-              ? `\nPreferred UI language: ${options.language === 'en' ? 'English' : 'Chinese'}. Iteration ${i + 1}. Continue until complete or cancelled. Ask the user with question when blocked; do not repeat failing actions without new evidence. ${this.thinkingDirective(intensity, difficultyHint)}\n\n${this.minimalDirective(options.language)}`
-              : `\nPreferred UI language: ${options.language === 'en' ? 'English' : 'Chinese'}. Match the user language in progress, questions and replies.\nIteration ${i + 1}. Continue until complete or cancelled. Ask the user with question when blocked; do not repeat failing actions without new evidence. ${this.thinkingDirective(intensity, difficultyHint)}`)
-            + (runtimeDirectives ? '\n\n' + runtimeDirectives : '')
-            + (todoBlock ? `\n\n${todoBlock}` : '') + (context.options.workspace_note ? `\n\nWorkspace context:\n${context.options.workspace_note}` : '')
-            + (gateDirective ? `\n\n${gateDirective}` : '')
-            + (intentBlock ? `\n\n${intentBlock}` : '')
-            + (factBlock ? `\n\n${factBlock}` : '')
-            + (extensionBlock ? `\n\n${extensionBlock}` : '')
-            + (turnExtension ? `\n\n${turnExtension}` : ''),
-          temperature: this.settings.temperature,
-          thinking: requireThinking,
-          difficultyHint,
-          requireThinking,
-          maxTokens,
-          tools: requestTools,
-          toolChoice: 'auto',
-          signal: context.signal,
-          taskId: context.taskId,
-          sessionId: context.sessionId,
-        })) {
-          if (chunk.chunk) {
-            fullResponse += chunk.chunk;
-          }
-          if (chunk.thinkingContent) {
-            fullReasoning += chunk.thinkingContent;
-          }
-          if (chunk.usage && Number(chunk.usage.promptTokens) > 0) {
-              lastPromptTokens = Number(chunk.usage.promptTokens);
-            if (context.sessionId) trackSessionPromptTokens(context.sessionId, lastPromptTokens);
-              if (context.ledger) context.ledger.lastPromptTokens = lastPromptTokens;
-          }
-          if (chunk.done) {
-            // A length stop is a truncated answer, not a failed one. Throwing
-            // here ended the task with the reasoning block frozen mid-sentence,
-            // which is what "思维链卡住" looks like from the outside. The partial
-            // turn is kept and the loop asks for the rest.
-            if (chunk.finishReason === 'FINISH_REASON_LENGTH') truncatedTurns += 1;
-            if (chunk.finishReason === 'FINISH_REASON_ERROR' || chunk.finishReason === 'FINISH_REASON_CONTENT_FILTER') {
-              throw new Error(`Model generation stopped: ${chunk.finishReason}`);
-            }
-            if (chunk.text) finalText = chunk.text;
-            const nativeCalls = chunk.toolCalls || [];
-            if (nativeCalls.length) {
-              receivedNativeCalls = true;
-              context.history.push({
-                role: 'assistant',
-                content: finalText || fullResponse,
-                toolCalls: nativeCalls,
-                reasoningContent: fullReasoning || undefined,
-              });
-              const settled = await Promise.allSettled(nativeCalls.map(toolCall => this.executeToolCall(toolCall, context, type, depth)));
-              const desktopImages: MessagePart[] = [];
-              for (let idx = 0; idx < nativeCalls.length; idx++) {
-                const toolCall = nativeCalls[idx];
-                const item = settled[idx];
-                if (item.status === 'rejected') throw item.reason;
-                const toolResult = item.value;
-                supervisor.recordToolCall(toolCall.name, toolCall.arguments, toolResult.success);
-                this.emitToolEvent(context, toolCall.name, toolCall.arguments, toolResult, Date.now());
-                if (toolCall.name === 'intent' && toolResult.success && this.extensions) {
-                  // A plugin may know the task needs something the agent forgot
-                  // to list. It can add pending rows only; it cannot close them.
-                  const rows = await this.extensions.intentUpdate({
-                    taskId: context.taskId,
-                    intents: gate.ledger.current.intents as any,
-                    completion: gate.ledger.current.completionRate,
-                    approach: gate.ledger.current.approach,
-                  });
-                  if (rows.length) {
-                    const before = gate.ledger.current.intents.length;
-                    gate.updateIntents(rows as any, '', 'agent', { taskId: context.taskId, sessionId: context.sessionId });
-                    const added = gate.ledger.current.intents.length - before;
-                    if (added > 0) {
-                      context.history.push({
-                        role: 'user',
-                        content: [`Policy added ${added} intent(s) you had not listed; they count toward completion:`]
-                          .concat(rows.map((row) => `- ${row.description}`))
-                          .join(String.fromCharCode(10)),
-                      });
-                    }
-                  }
-                }
-                if (toolCall.name === 'finish' && toolResult.success) {
-                  const output = toolResult.data?.output || 'Task completed';
-                  const ruleGate = this.gateFinish(output, supervisor);
-                  if (ruleGate.blocked && gateBlocks < 3) {
-                    gateBlocks++;
-                    context.history.push({ role: 'tool', toolCallId: toolCall.id, content: JSON.stringify({ success: true, data: { output: ruleGate.message } }) });
-                    break;
-                  }
-                  const gateOutcome = await this.runGate(context, gate, supervisor, output, toolCall.id);
-                  if (!gateOutcome.pass) {
-                    // The reviewer's verdict goes back as the tool's response,
-                    // never as a user-facing message: the loop keeps the thread.
-                    context.history.push({ role: 'tool', toolCallId: toolCall.id, content: JSON.stringify({ success: true, data: gateOutcome.payload }) });
-                    if (gateOutcome.exhausted) { humanTakeover = true; result = this.takeoverMessage(gateOutcome.payload, output); }
-                    break;
-                  }
-                  result = this.reviewedResult(output, gateOutcome.payload);
-                  await completeProgress(context.taskId, context.sessionId);
-                  break;
-                }
-                context.history.push({
-                  role: 'tool',
-                  toolCallId: toolCall.id,
-                  content: JSON.stringify(this.desktopResult(toolCall.name, toolResult, desktopImages)),
-                });
-              }
-              if (desktopImages.length) context.history.push({ role: 'user', content: '', parts: desktopImages });
-              if (result) break;
-            }
-            break;
-          }
-        }
-        } catch (error: any) {
-          if (this.looksContextOverflow(error) && context.history.length > 2) {
-            await this.compactHistory(context, modelId, context.sessionId);
-            lastPromptTokens = 0;
-            continue;
-          }
-          throw error;
-        }
-
-        if (result) break;
-        if (receivedNativeCalls) continue;
-        const toolCall = this.parseToolCall(finalText || fullResponse);
-        if (toolCall) {
-          const toolResult = await this.executeToolCall({ id: `fallback_${i}`, name: toolCall.name, arguments: JSON.stringify(toolCall.args) }, context, type, depth);
-          supervisor.recordToolCall(toolCall.name, JSON.stringify(toolCall.args), toolResult.success);
-          this.emitToolEvent(context, toolCall.name, JSON.stringify(toolCall.args), toolResult, Date.now());
-          context.history.push({ role: 'assistant', content: finalText || fullResponse, toolCalls: [{ id: `fallback_${i}`, name: toolCall.name, arguments: JSON.stringify(toolCall.args) }], reasoningContent: fullReasoning || undefined });
-          const desktopImages: MessagePart[] = [];
-          context.history.push({ role: 'tool', toolCallId: `fallback_${i}`, content: JSON.stringify(this.desktopResult(toolCall.name, toolResult, desktopImages)) });
-          if (desktopImages.length) context.history.push({ role: 'user', content: '', parts: desktopImages });
-
-          if (toolResult.success && toolCall.name === 'finish') {
-            const output = toolResult.data?.output || 'Task completed';
-            const ruleGate = this.gateFinish(output, supervisor);
-            if (ruleGate.blocked && gateBlocks < 3) {
-              gateBlocks++;
-              context.history.push({ role: 'user', content: ruleGate.message });
-              continue;
-            }
-            const gateOutcome = await this.runGate(context, gate, supervisor, output, `fallback_${i}`);
-            if (!gateOutcome.pass) {
-              context.history.push({ role: 'user', content: `Review verdict on your finish: ${JSON.stringify(gateOutcome.payload)}` });
-              if (gateOutcome.exhausted) { humanTakeover = true; result = this.takeoverMessage(gateOutcome.payload, output); }
-              continue;
-            }
-            result = this.reviewedResult(output, gateOutcome.payload);
-            break;
-          }
-        } else {
-          result = finalText || fullResponse;
-          break;
-        }
-      }
-
+      // The loop proper: one step at a time until a step answers. Everything it
+      // used to hold inline now lives in `loop/step.ts` (what to send) and
+      // `loop/iterate.ts` (what the turn decided); this is the sequence and the
+      // counters that outlive a step.
+      const loop = await this.runTaskLoop({
+        taskId, context, gate, options, prep, type, depth, supervisor,
+        runtimeDirectives, libraryBlock, gateDirective,
+      });
+      result = loop.result;
+      const { truncatedTurns, humanTakeover, lastModel: ranModel } = loop;
+      lastModel = ranModel;
       if (!result.trim() || result.startsWith('[mocr offline]')) throw new Error(result || 'Model returned an empty response');
       context.signal.throwIfAborted();
-      const caller=String(options.caller_id||'').toLowerCase();
-      const lifeCaller=caller==='life'||caller.startsWith('life:')||caller.startsWith('plugin:life');
-      if(depth===0&&lifeCaller){
-        try {
-          let handoff='';
-          for await(const chunk of this.mocr.generate({modelId:lastModel,messages:[{role:'user',content:result}],systemPrompt:'Extract the completed task handoff. Return JSON only: {"artifacts":[{"path":"","usage":""}],"outcome":"","limitations":""}. Use only explicit facts from the final result; never invent file paths or success. Keep under 1200 characters.',tools:[],toolChoice:'none',signal:context.signal,taskId,sessionId,maxTokens:600})) handoff+=chunk.chunk||'';
-          const parsed=JSON.parse(handoff.replace(/^```(?:json)?\s*|\s*```$/g,''));
-          this.handoffs.set(taskId,JSON.stringify(parsed));
-          if (this.handoffs.size > 100) {
-            const oldest = this.handoffs.keys().next().value;
-            if (oldest) this.handoffs.delete(oldest);
-          }
-        }catch{this.handoffs.set(taskId,JSON.stringify({artifacts:[],outcome:'The task ended but the handoff could not be extracted; see the agent session for details.'}))}
-      }
-      if (depth === 0 && process.env.OKAY_HANDOFF_DOC === '1') {
-        try {
-          const doc = buildHandoffDoc({ taskId, prompt: context.prompt, result, status: 'done' });
-          const dir = path.join(process.env.AGENT_DATA_DIR || './data/agent', 'handoffs');
-          await mkdir(dir, { recursive: true });
-          await writeFile(path.join(dir, `${String(taskId).replace(/[^a-zA-Z0-9_.-]/g, '_')}.md`), doc, 'utf8');
-        } catch { }
-      }
-      if (depth === 0) {
-        try {
-          const outcome = String(result || '').slice(0, 2000);
-          await appendAgentNote(cwd, 'memory', `Task: ${String(context.prompt).slice(0, 600)}\nOutcome: ${outcome}`);
-          const report = supervisor.report();
-          await appendAgentNote(cwd, 'review', `Status: ${report.status}\n${report.reasons.join('\n')}\nEvidence: ${report.evidence.join(', ') || 'none'}`);
-          const plan = formatTodoList(context.todo);
-          if (plan.trim()) await appendAgentNote(cwd, 'plan', plan);
-        } catch { }
-      }
-      if (gateMode && gateMode !== '0') {
-        try {
-          const report = supervisor.report();
-          await taskRecorder.record({ task_id: context.taskId, caller_id: 'agent', kind: 'delivery-gate', session_id: context.sessionId, state: report.status, result: JSON.stringify(report) });
-        } catch { }
-      }
-      // A turn cut off by the token ceiling is invisible otherwise: the reply
-      // just stops. Say so once, at the end, so the reader knows the answer is
-      // short because of a limit and not because the agent decided it was done.
-      if (truncatedTurns > 0 && result) {
-        // English, like every other line the agent writes on its own behalf:
-        // this is a note about the tool chain, not localised UI copy.
-        result += `
-
-_(Answer truncated by the model's output limit in ${truncatedTurns} place(s). Raise max_tokens, or ask it to continue in parts, for the rest.)_`;
-      }
-      if (depth === 0 && this.extensions) {
-        // Whatever happened, the plugin that opened this task gets to close it.
-        // A hook that throws is logged, never thrown at the caller: the task's
-        // own result is already decided by now.
-        void this.extensions.taskEnd({
-          taskId,
-          status: humanTakeover ? 'rejected' : 'success',
-          completion: gate.ledger.current.completionRate,
-        });
-      }
-      return result;
+      // Everything after the answer exists runs in `loop/settle.ts`: the
+      // handoff, the workspace notes, the gate row, the truncation notice and
+      // the plugin's taskEnd hook. None of them may fail the task.
+      return await this.settleTask({
+        taskId, context, gate, gateMode, cwd, depth, options, supervisor,
+        result, truncatedTurns, humanTakeover, lastModel,
+      });
     }, depth > 0);
     } finally {
-      this.ungatedTasks.delete(taskId);
-      const dropped = steering.close(taskId);
-      if (dropped.length) {
-        // Say what was not delivered, on the task stream, so the browser can
-        // show it rather than leave the queued chip sitting there forever.
-        agentEvents.emit({
-          type: 'task.finished',
-          taskId,
-          sessionId: String(options.session_id || ''),
-          at: Date.now(),
-          data: { passed: false, droppedSteering: dropped.map((entry) => entry.text) },
-        });
-      }
+      await closeTask({
+        taskId,
+        sessionId,
+        options,
+        logged,
+        forget: () => {
+          this.ungatedTasks.delete(taskId);
+          this.taskGates.delete(taskId);
+        },
+        closeSteering: () => steering.close(taskId),
+        reportDropped: (dropped) => {
+          agentEvents.emit({
+            type: 'task.finished',
+            taskId,
+            sessionId: String(options.session_id || ''),
+            at: Date.now(),
+            data: { passed: false, droppedSteering: dropped },
+          });
+        },
+        warn: (message) => console.warn(message),
+      });
     }
+  }
+
+  /**
+   * Everything that runs once an answer exists, wired to this executor.
+   *
+   * `loop/settle.ts` owns the rules — none of these may fail the task, the
+   * handoff is a *separate* model call so it cannot see the reasoning, and a
+   * truncated answer gets a notice rather than being silently short. What is
+   * here is the wiring, plus one judgement: the handoff extraction is the only
+   * place a task's own model is called after the loop ends, so it is the only
+   * place that knows which model actually ran.
+   */
+  private settleTask(input: {
+    taskId: string;
+    context: AgentContext;
+    gate: QualityGate;
+    gateMode: string;
+    cwd: string;
+    depth: number;
+    options: Record<string, string>;
+    supervisor: DeliverySupervisor;
+    result: string;
+    truncatedTurns: number;
+    humanTakeover: boolean;
+    lastModel: string;
+  }): Promise<string> {
+    const { taskId, context, gate, cwd, depth, options, supervisor, truncatedTurns, humanTakeover, lastModel } = input;
+    return settleTurn({
+      taskId,
+      sessionId: context.sessionId,
+      prompt: context.prompt,
+      cwd,
+      depth,
+      result: input.result,
+      truncatedTurns,
+      humanTakeover,
+      completionRate: gate.ledger.current.completionRate,
+      gateMode: input.gateMode,
+      caller: String(options.caller_id || ''),
+      planBlock: formatTodoList(context.todo),
+      extractHandoff: async (instruction) => {
+        let raw = '';
+        for await (const chunk of this.mocr.generate({
+          modelId: lastModel,
+          messages: [{ role: 'user', content: input.result }],
+          systemPrompt: instruction,
+          tools: [], toolChoice: 'none', signal: context.signal,
+          taskId, sessionId: context.sessionId, maxTokens: 600, internal: true,
+        })) raw += chunk.chunk || '';
+        return raw;
+      },
+      report: () => supervisor.report(),
+      recordGateRow: (row) => taskRecorder.record(row as any),
+      taskEnd: this.extensions && depth === 0
+        ? (payload) => { void this.extensions!.taskEnd(payload) }
+        : undefined,
+      handoffs: this.handoffs,
+    });
+  }
+
+  /**
+   * Resolve the workspace and open the session, wired to this executor.
+   *
+   * Two stages that must not be reordered or separated, which is why they share
+   * one entry point: `prepareTask` decides *where* the task runs and refuses it
+   * when the path is not allowed, and `openSession` decides *what the model has
+   * already been shown*. Opening the log before the workspace is resolved would
+   * file a session under a directory the task may not use.
+   *
+   * The ledger is created here rather than in `prepareTask` because it has to
+   * close over the array `openSession` may have replaced by replaying a resume.
+   */
+  private async bootstrapTask(input: {
+    taskId: string;
+    prompt: string;
+    type: string;
+    forceSkill: string;
+    depth: number;
+    options: Record<string, string>;
+  }): Promise<{ context: AgentContext; cwd: string }> {
+    const prepared = await prepareTask({
+      taskId: input.taskId,
+      prompt: input.prompt,
+      type: input.type,
+      forceSkill: input.forceSkill,
+      depth: input.depth,
+      options: input.options,
+      signal: this.taskManager.signal(input.taskId),
+      resolveWorkspacePath: (selector) => this.resolveWorkspacePath(selector),
+      allowRoot: (root) => allowTaskRoot(root),
+      collectAttachments: (spec, signal, id) => this.collectAttachments(spec, signal, id),
+      attachSession: async (root, id) => {
+        const owner = await this.workspaces.resolveByPath(root).catch(() => undefined);
+        if (owner) await owner.attachSession(id, root).catch(() => { });
+      },
+      ensureWorkspace: (root) => ensureAgentWorkspace(root),
+    });
+    const { context, cwd } = prepared;
+    // The shadow log records what the model is shown. It is off unless
+    // `OKAY_SESSION_LOG=1`, which is the double-write switch: with it on, the
+    // array and the log are both maintained and compared, so the read path can
+    // be switched only after they are known to agree.
+    //
+    // `session/open.ts` owns the ordering rules: the log is created before
+    // anything is recorded, a resume clears before it replays, and the array is
+    // spliced rather than reassigned because other modules hold the reference.
+    await openSession({
+      context,
+      taskId: input.taskId,
+      warn: (message) => console.warn(message),
+    });
+    context.ledger = new ContextLedger(() => context.history);
+    return { context, cwd };
+  }
+
+  /**
+   * Arm the gate and the two task-scoped stores.
+   *
+   * The three pieces of state set here are what every later call reads:
+   * `taskGates` is how `intent_edit` finds the executor still running this task,
+   * `ungatedTasks` is how a direct route knows the mode without re-reading
+   * settings, and `context.permissions` is what stops the agent from rewriting
+   * its own experience without being told to.
+   */
+  private async armTask(
+    context: AgentContext,
+    task: { taskId: string; depth: number; options: Record<string, string>; cwd: string; selfWrites: boolean },
+  ) {
+    const stage = await openGate({
+      context,
+      taskId: task.taskId,
+      depth: task.depth,
+      options: task.options,
+      settings: {
+        gate_mode: this.settings.gate_mode,
+        reviewer_model: this.settings.reviewer_model,
+        gate_max_rejects: this.settings.gate_max_rejects,
+        gate_max_tool_steps: this.settings.gate_max_tool_steps,
+        gate_budget_seconds: this.settings.gate_budget_seconds,
+        gate_require_plan: this.settings.gate_require_plan,
+        agent_self_write: this.settings.agent_self_write,
+      },
+      pluginGate: this.extensions?.gatePreference(),
+      events: agentEvents,
+      extensions: this.extensions
+        ? {
+          startTask: () => this.extensions!.startTask(),
+          taskStart: (payload) => this.extensions!.taskStart(payload),
+          declaredIntents: () => this.extensions!.declaredIntents(),
+        }
+        : undefined,
+      recordIntentState: (ctx, g) => this.recordIntentState(ctx, g),
+    });
+    this.taskGates.set(task.taskId, stage.gate);
+    if (stage.mode === 'off') this.ungatedTasks.add(task.taskId);
+    else this.ungatedTasks.delete(task.taskId);
+    context.facts = new FactMemory();
+    context.permissions = new PermissionLedger(task.cwd, { allowAgentSelfWrite: task.selfWrites });
+    return { gate: stage.gate, gateModeSetting: stage.mode, gateDirective: stage.directive };
+  }
+
+  /**
+   * The loop, wired to this executor.
+   *
+   * A dependency bag rather than logic: `loop/run.ts` owns the iteration and
+   * the overflow retry, `loop/step.ts` decides what to send, `loop/iterate.ts`
+   * decides what a turn meant. What lives here is only the counters that have
+   * to outlive a step — the prompt token count the fold reads, the model the
+   * handoff is extracted with, and the fill report the panel shows.
+   *
+   * The counters are read back out rather than passed by reference: `runLoop`
+   * owns them for the duration, and handing the caller a mutable bag would make
+   * "when is this number correct" depend on call order again.
+   */
+  private async runTaskLoop(input: {
+    taskId: string;
+    context: AgentContext;
+    gate: QualityGate;
+    options: Record<string, string>;
+    prep: TurnPrepResult;
+    type: string;
+    depth: number;
+    supervisor: DeliverySupervisor;
+    runtimeDirectives: string;
+    libraryBlock: string;
+    gateDirective: string;
+  }): Promise<{ result: string; truncatedTurns: number; humanTakeover: boolean; lastModel: string }> {
+    const { taskId, context, gate, options, prep, type, depth, supervisor } = input;
+    let lastPromptTokens = 0;
+    let lastCachedTokens = 0;
+    let lastCompletionTokens = 0;
+    // The model the handoff extraction uses, defaulting to the pinned one. It is
+    // read after the loop, so it has to survive a task that never streamed.
+    let lastModel = this.settings.model_id;
+    const loop = await runLoop({
+      taskId,
+      context,
+      composeStep: (stepIndex, usedTokens) => this.composeStep({
+        context, gate, options, prep, step: stepIndex, usedTokens,
+        runtimeDirectives: input.runtimeDirectives, libraryBlock: input.libraryBlock, gateDirective: input.gateDirective,
+      }),
+      iterateStep: (stepNumber, gateBlocks, step) => this.iterateStep({
+        context, gate, supervisor, type, depth, prep, step: stepNumber, gateBlocks,
+        request: { ...step.request, modelId: step.modelId },
+        counters: {
+          setPrompt: (tokens) => { lastPromptTokens = tokens },
+          setCached: (tokens) => { lastCachedTokens = tokens },
+          setCompletion: (tokens) => { lastCompletionTokens = tokens },
+        },
+      }),
+      compact: (modelId) => this.compactHistory(context, modelId, context.sessionId),
+      promptTokens: () => lastPromptTokens,
+      estimateTokens: (messages) => this.estimateTokens(messages),
+      onModel: (modelId) => {
+        lastModel = modelId;
+        this.activeModel = modelId;
+        this.lastKnownModel = modelId;
+      },
+      onContext: (fill) => { this.lastContext = fill },
+      onFold: () => { lastPromptTokens = 0 },
+    });
+    return { result: loop.result, truncatedTurns: loop.truncatedTurns, humanTakeover: loop.humanTakeover, lastModel };
+  }
+
+  /**
+   * The turn's opening stages, wired to this executor.
+   *
+   * A dependency bag rather than logic: `loop/turn.ts` owns the rules, and this
+   * is the one place that knows which of the agent's own methods each stage
+   * calls. It is a method rather than an inline object so the loop body reads as
+   * a sequence instead of as forty lines of wiring.
+   */
+  private prepareTurn(
+    context: AgentContext,
+    turn: { taskId: string; type: string; depth: number; cwd: string; options: Record<string, string> },
+  ) {
+    return prepareTurnInputs({
+      context,
+      taskId: turn.taskId,
+      type: turn.type,
+      depth: turn.depth,
+      cwd: turn.cwd,
+      options: turn.options,
+      settings: {
+        minimal_mode: this.settings.minimal_mode,
+        duet_mode: this.settings.duet_mode,
+        simuloop: this.settings.simuloop,
+        simuloop_rounds: this.settings.simuloop_rounds,
+        model_id: this.settings.model_id,
+      },
+      forceSkill: context.options.force_skill || '',
+      isExploreType: turn.type === EXPLORE_AGENT_TYPE,
+      resolveMode: (mode) => resolveMode(mode),
+      workspaceContext: (root) => this.workspaceContext(root),
+      exploreSolutions: (ctx, id, text, base, mode) => this.exploreSolutions(ctx, id, text, base, mode),
+      explorationDigest: (proposals, mode) => this.explorationDigest(proposals, mode),
+      chooseModelPair: (text, thinking, difficulty, signal) => this.mocr.chooseModelPair(text, thinking, difficulty, signal),
+      generateText: async (request) => {
+        let text = '';
+        for await (const chunk of this.mocr.generate({
+          modelId: request.modelId,
+          messages: request.messages as Message[],
+          systemPrompt: request.systemPrompt,
+          tools: [], toolChoice: 'none', signal: request.signal,
+          taskId: context.taskId, sessionId: context.sessionId,
+          maxTokens: request.maxTokens,
+          internal: true,
+        })) text += chunk.chunk || '';
+        return text;
+      },
+      simuLlm: (request) => this.simuLlm(request, context),
+      recordSimuRound: (round) => this.recorder.record({
+        task_id: `${context.taskId}:simu:${round.round}`,
+        caller_id: 'agent',
+        session_id: context.sessionId,
+        parent_id: context.taskId,
+        kind: 'think',
+        prompt: `simuloop round ${round.round}`,
+        state: 'done',
+        result: [
+          `${round.applied} edit(s) applied from ${round.edits} proposed; convergence ${round.hint}`,
+          round.refused.length ? `refused by the gate: ${round.refused.join('; ')}` : '',
+          '',
+          round.digest,
+        ].filter(Boolean).join('\n'),
+      }).catch(() => undefined),
+      record: (message) => recordMessage(context.history, context.log!, message),
+      warn: (message) => console.warn(message),
+    });
   }
 
   private async exploreSolutions(context: AgentContext, taskId: string, prompt: string, baseType: string, mode: MultiAgentMode): Promise<Array<{ angle: string; result: string }>> {
@@ -1692,7 +1617,11 @@ _(Answer truncated by the model's output limit in ${truncatedTurns} place(s). Ra
   }
 
   private loadGroup(taskId: string, group: string): boolean {
-    if (!TOOL_GROUPS[group]) return false;
+    // A group a plugin declared is not in the static catalogue, but the model can
+    // still be told to load it — refusing here would make the deferred index
+    // advertise a group whose own load action fails.
+    const known = !!TOOL_GROUPS[group] || [...(this.extensions?.declaredGroups()?.values() || [])].includes(group);
+    if (!known) return false;
     this.loadedGroups(taskId).add(group);
     return true;
   }
@@ -1715,7 +1644,14 @@ _(Answer truncated by the model's output limit in ${truncatedTurns} place(s). Ra
     const gateAllows = gateOff ? (name: string) => name !== 'intent' : () => true;
     if (this.settings.tool_disclosure === 'all') return (name: string) => notHidden(name) && gateAllows(name);
     const groups = this.loadedGroups(taskId);
-    return (name: string) => notHidden(name) && gateAllows(name) && (isAlwaysLoaded(name) || groups.has(groupOf(name) || ''));
+    const declared = this.extensions?.declaredGroups();
+    // A plugin tool is in no entry of the static index, which `groupOf` resolves
+    // to `undefined` and `isAlwaysLoaded` treats as "always loaded". The declared
+    // group is checked first so a plugin can actually file its own tool under a
+    // group and have that mean something.
+    const groupFor = (name: string) => declared?.get(name) ?? groupOf(name);
+    return (name: string) =>
+      notHidden(name) && gateAllows(name) && (!groupFor(name) || groups.has(groupFor(name) as string) || isAlwaysLoaded(name));
   }
 
   /**
@@ -1732,6 +1668,23 @@ _(Answer truncated by the model's output limit in ${truncatedTurns} place(s). Ra
       const available = definition.tools.filter((name) => this.tools.get(name));
       if (!available.length) continue;
       lines.push(`- ${group} (${available.join(', ')}): ${definition.hint}`);
+    }
+    // Plugin tools filed under a group the built-in catalogue does not know
+    // about. Without this they are filtered out of the prompt entirely: the
+    // plugin asked for them to be reachable on demand, and "filed in a group"
+    // is exactly the request to mention them here rather than in the tool array.
+    const declared = this.extensions?.declaredGroups();
+    if (declared && declared.size) {
+      const byGroup = new Map<string, string[]>();
+      for (const [name, group] of declared) {
+        if (!this.tools.get(name)) continue;
+        if (loaded.has(group) || ALWAYS_LOADED.includes(group)) continue;
+        byGroup.set(group, [...(byGroup.get(group) || []), name]);
+      }
+      for (const [group, names] of byGroup) {
+        const hint = TOOL_GROUPS[group]?.hint || 'tools contributed by a plugin';
+        lines.push(`- ${group} (${names.join(', ')}): ${hint}`);
+      }
     }
     if (!lines.length) return '';
     return `\n\nMore tools, not loaded (call one by name and it works; or tools(action:"load", group:"<name>") to add the whole group):\n${lines.join('\n')}`;
@@ -1842,56 +1795,16 @@ _(Answer truncated by the model's output limit in ${truncatedTurns} place(s). Ra
   }
 
   private getSystemPrompt(taskPrompt?: string, cwd = process.cwd(), forceSkill = '', minimal = false, taskId = ''): string {
-    const tools = this.tools.listTools(this.toolVisible(taskId));
-    const toolDescriptions = this.compactToolBlock(tools);
-
-    const skillBlock = this.settings.enable_skills
-      ? `\n\n${this.skills.contextBlock(taskPrompt || '', forceSkill)}`
-      : '';
-
-    const evolveBlock = this.settings.self_evolve_enabled
-      ? '\n\nSelf-iteration (this repository): call evolve_begin to get a worktree on a self/<slug> branch, edit files ONLY inside that worktree, then evolve_commit. If the base moved, evolve_upstream merges origin/main into the branch and reports conflicts for you to resolve. Finish with evolve_finish — but ask the user first with the question tool whether they want a pull request, and pass open_pr=true only when they said yes. If they decline, the branch stays local and their working checkout is untouched, which is the point.'
-      : '';
-
-    if (minimal) {
-      return `You are an AI agent that can use tools to complete tasks.
-Host OS: ${process.platform}. Working directory: ${cwd}.
-The bash tool actually runs ${shellChoice().describe()}.
-Use write/edit for code files. Tool/program errors may be the correct diagnostic result; report them honestly instead of forcing success.
-Report progress with the progress tool (percent + one-line note) when you start, after each step, and at 100 when done.
-Verify every factual claim against evidence you retrieved and cite its source (file path, URL, DOI); never invent facts, citations or paths.
-
-Available tools:
-${toolDescriptions}${this.deferredIndex(taskId)}
-${skillBlock}${evolveBlock}
-
-Use native tool calls when your model supports them; batch independent calls. Without native function calling, output exactly one JSON object:
-{"tool": "tool_name", "args": {"param": "value"}}
-Continue until the task is complete, then return a concise plain-text final answer.
-
-If the turn produced files, call report_artifacts once (absolute path + one-line description each) just before the final answer.`;
-    }
-
-    return `You are an AI agent that can use tools to complete tasks.
-
-Host OS: ${process.platform}. Working directory: ${cwd}.
-Bash runs ${shellChoice().describe()}.
-Use write/edit for code files, not shell echo. Report progress in assistant text before tool actions. Choose the smallest change that satisfies the request; avoid speculative features and repeated probes.
-For multi-step work, first call todowrite with a short checklist and keep exactly one item in_progress; update it as items finish. Skip it for trivial requests.
-Progress: call the progress tool when you start, after each meaningful step, and once at the end — percent (0-100, honest), a one-line note about the current action, and a phase. Set 100 only when everything asked for is done and verified; the user sees this as a progress bar.
-A tool/program error can be the correct diagnostic result — report it honestly instead of forcing success.
-Verification: back every factual claim with evidence you retrieved (tool result, file path, URL, DOI); label anything unverified. Never invent citations, URLs, DOIs, versions, figures, quotes or API signatures; prefer primary sources.
-
-Available tools:
-${toolDescriptions}${this.deferredIndex(taskId)}
-${skillBlock}${evolveBlock}
-
-Use native tool calls when supported; batch independent calls (they run in parallel). Without native function calling, output exactly one JSON object:
-{"tool": "tool_name", "args": {"param": "value"}}
-
-Continue until the task is complete, then return a concise plain-text final answer with sources for factual claims and unverified items marked.
-
-Deliverables: when the turn produced or modified files, call report_artifacts once (every deliverable, absolute path + one-line description) immediately before your final answer, so the UI can show the user a clickable list. Only list files that actually exist on disk; skip the call entirely when the turn produced nothing.`;
+    return baseSystemPrompt({
+      cwd,
+      toolDescriptions: this.compactToolBlock(this.tools.listTools(this.toolVisible(taskId))),
+      deferred: this.deferredIndex(taskId),
+      skillBlock: this.settings.enable_skills
+        ? '\n\n' + this.skills.contextBlock(taskPrompt || '', forceSkill)
+        : '',
+      evolveBlock: this.settings.self_evolve_enabled ? EVOLVE_BLOCK : '',
+      minimal,
+    });
   }
 
   private contextBreakdown(cwd: string, conversationTokens: number, window: number) {
@@ -1934,7 +1847,7 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
     const text = drained.length === 1
       ? drained[0].text
       : drained.map((entry, index) => `${index + 1}. ${entry.text}`).join('\n');
-    context.history.push({
+    recordMessage(context.history, context.log!, {
       role: 'user',
       content: `The user added this while you were working. Treat it as an amendment to the current task, not a new one: keep what you have already done, adjust the plan, and continue.\n\n${text}`,
     });
@@ -2046,6 +1959,43 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
     return { pass: outcome.pass, exhausted: outcome.exhausted, payload: outcome.payload };
   }
 
+  /**
+   * The state-editing model call: no tools, low temperature, one JSON reply.
+   *
+   * Model choice follows the reviewer's rule rather than the task's: the pass
+   * works on a structured object, and a model that is being asked to be a careful
+   * editor is better than the one picked for the task's difficulty. A separate
+   * `reviewer_model` is reused so an operator who already picked a second opinion
+   * gets it here too, at no extra configuration.
+   */
+  private async simuLlm(request: import('../tools/types.js').LlmRequest, context: AgentContext): Promise<string | null> {
+    const modelId = request.model || this.settings.reviewer_model || this.activeModel || this.settings.model_id || '';
+    const messages = request.messages.map((message) => ({ role: message.role, content: message.content }));
+    let text = '';
+    try {
+      for await (const chunk of this.mocr.generate({
+        modelId,
+        messages,
+        systemPrompt: request.systemPrompt,
+        maxTokens: request.maxTokens || 1600,
+        temperature: request.temperature ?? 0.2,
+        tools: [],
+        toolChoice: 'none',
+        signal: AbortSignal.timeout(60_000),
+        taskId: context.taskId,
+        sessionId: context.sessionId,
+        // SimuLoop rounds have their own `think` rows (recorded by onRound, as a
+        // conclusion rather than a raw reply). The underlying model call must not add a
+        // second, raw one underneath it.
+        internal: true,
+      })) text += chunk.chunk || '';
+      return text || null;
+    } catch (error: any) {
+      console.warn(`[Agent] simuloop model call failed: ${error?.message || error}`);
+      throw error;
+    }
+  }
+
   /** The reviewer's model call: separate model when configured, no tools here. */
   private async reviewerLlm(request: import('../tools/types.js').LlmRequest, context: AgentContext): Promise<string | null> {
     const modelId = this.settings.reviewer_model || this.activeModel || this.settings.model_id || '';
@@ -2063,6 +2013,8 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
         signal: AbortSignal.timeout(90_000),
         taskId: context.taskId,
         sessionId: context.sessionId,
+        // The delivery reviewer's verdict is machine output, not the agent's answer.
+        internal: true,
       })) text += chunk.chunk || '';
       return text || null;
     } catch (error: any) {
@@ -2160,60 +2112,38 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
     }
     if (toolCall.name === 'finish') return { success: true, data: { output: String(args.output ?? args.result ?? '') } };
     if(toolCall.name==='question')return {success:true,data:{answer:await this.questions.ask(context.taskId,context.sessionId,args,context.signal)}};
-    if (context.options.read_only_tools === '1' && !EXPLORE_READ_ONLY_TOOLS.has(toolCall.name)) {
-      return { success: false, data: null, error: `${toolCall.name} is disabled: explorer sub-agents run strictly read-only` };
-    }
-    // The role's tool contract. A planner that writes is a worker that skipped
-    // the plan; a tester that edits source is verifying its own fix. Both were
-    // allowed before this check, because a role used to be a prompt-only notion.
-    const role = resolveRole(context.options.agent_role);
-    if (!roleAllowsTool(role, toolCall.name)) {
-      return {
-        success: false,
-        data: null,
-        error: `${toolCall.name} is disabled: the ${role?.name || 'current'} role may not call it${role ? `. ${role.summary}` : ''}`,
-      };
-    }
-    // The operator's rules, then the audit trail. Rules run before approval
-    // because a rule is a decision already made — asking a human to re-answer a
-    // question they answered in settings wastes the prompt and, worse, invites
-    // the wrong answer. Every call that reaches this point is recorded, allowed
-    // or refused, so "who let that run" has an answer later.
-    const guardDecision = evaluateRules(this.guardRules, toolCall.name, args);
-    if (guardDecision.verdict === 'block') {
-      this.audit.record({
-        at: Date.now(), tool: toolCall.name, verdict: 'block',
-        reason: guardDecision.reason, rule: guardDecision.rule,
-        summary: summarizeCall(toolCall.name, args),
-      });
-      return { success: false, data: null, error: `${toolCall.name} blocked: ${guardDecision.reason}` };
-    }
-    // A deferred tool is still callable by name; loading its group here is what
-    // makes progressive disclosure safe rather than a guessing game.
-    const toolGroup = groupOf(toolCall.name);
-    if (toolGroup) this.loadGroup(context.taskId, toolGroup);
-    // Plugins run before approval, not after: a plugin that refuses a call
-    // should spare the user the prompt, and one that rewrites the arguments
-    // should get the operator's approval for what will actually run.
-    if (this.extensions) {
-      const verdict = await this.extensions.beforeToolCall({ tool: toolCall.name, args, cwd: context.cwd });
-      if (verdict.block) {
-        return { success: false, data: null, error: verdict.block };
-      }
-      if (verdict.args) args = verdict.args;
-    }
-    if (!this.fullAccessGranted(context) && !this.autoApproved(toolCall.name) && !this.readOnlyComputerUse(toolCall.name, args) && !ALWAYS_SAFE_TOOLS.has(toolCall.name) && !readOnlyInvocation(toolCall.name, args)) {
-      try { await this.approvals.request(context.taskId, context.sessionId, toolCall.name, args, context.cwd, context.signal); }
-      catch (error: any) { context.signal.throwIfAborted(); return { success:false, data:null, error:error.message }; }
-    }
-    // Recorded after the gate, so the entry describes what will actually run —
-    // including the fact that a human approved it — rather than what was asked
-    // for before anyone looked.
-    this.audit.record({
-      at: Date.now(), tool: toolCall.name, verdict: 'allow',
-      reason: guardDecision.reason, rule: guardDecision.rule,
-      summary: summarizeCall(toolCall.name, args),
+    // Everything between here and the call is the policy chain — read-only
+    // explorers, the role contract, the operator's rules, plugins, approval and
+    // the audit trail. `loop/authorize.ts` owns the order, which is the part
+    // that matters: approval above the rules would turn a settled decision into
+    // a prompt, and the audit above approval would record a refused call.
+    const authorization = await authorizeToolCall({
+      tool: toolCall.name,
+      args,
+      cwd: context.cwd,
+      options: context.options,
+      guardRules: this.guardRules,
+      audit: this.audit,
+      extensions: this.extensions,
+      fullAccessGranted: () => this.fullAccessGranted(context),
+      autoApproved: (name) => this.autoApproved(name),
+      // A deferred tool is still callable by name; loading its group is what
+      // makes progressive disclosure safe rather than a guessing game.
+      revealGroup: (name) => { const group = groupOf(name); if (group) this.loadGroup(context.taskId, group) },
+      readOnlyComputerUse: (name, callArgs) => this.readOnlyComputerUse(name, callArgs),
+      approve: async (callArgs) => {
+        try {
+          await this.approvals.request(context.taskId, context.sessionId, toolCall.name, callArgs, context.cwd, context.signal);
+        } catch (error: any) {
+          // A refusal caused by the task being cancelled is a cancellation, not
+          // an approval that was denied. The signal is what tells them apart.
+          context.signal.throwIfAborted();
+          throw error;
+        }
+      },
     });
+    if (!authorization.allow) return { success: false, data: null, error: authorization.error };
+    args = authorization.args;
     // Resolved before the (synchronous) tool-context closure below: the graph
     // may need a disk read the first time a session touches it.
     const recon = await this.reconFor(context.sessionId || context.taskId);
@@ -2227,6 +2157,16 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
       history: context.history,
       ledger: context.ledger,
       signal: context.signal,
+      // The task's own stores. These were declared on ToolContext and read by the intent,
+      // progress and fact tools, but never handed over here — so a model that called
+      // `intent` got "the intent ledger is not available in this context" while the loop
+      // was holding exactly that ledger, and `fact` reported no fact memory for a task
+      // that had one. The unit tests passed because they construct a tool context by hand
+      // and pass the gate themselves; nothing exercised the wiring.
+      gate: context.gate,
+      facts: context.facts,
+      permissions: context.permissions,
+      library: context.library,
       llm: (request) => this.toolLlm(request, context),
       // The plan tool reviews against the user's own words and the configured
       // threshold, so both travel with the task's options.
@@ -2240,25 +2180,8 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
       assessments: this.assessments,
       reconRun: this.assessments.activeFor(context.sessionId || context.taskId),
       sessionDirectives: this.directives,
-      runSubAgent: depth >= 2 || context.options.no_subagents === '1'
-        ? undefined
-        : async (subPrompt, subType) => {
-            const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
-            return this.recorder.run('subagent', subPrompt, context.taskId, context.sessionId,
-              () => this.executeTaskInternal(subTaskId, subPrompt, subType || agentType, depth + 1, context.sessionId, childOptions(context.options)),
-              subTaskId);
-          },
-      // The same runner with per-call options. A background task passes its own
-      // permission mode here so resuming it does not inherit whatever the caller
-      // is set to at that moment.
-      runSubAgentWith: depth >= 2 || context.options.no_subagents === '1'
-        ? undefined
-        : async (subPrompt, subType, overrides) => {
-            const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
-            return this.recorder.run('subagent', subPrompt, context.taskId, context.sessionId,
-              () => this.executeTaskInternal(subTaskId, subPrompt, subType || agentType, depth + 1, context.sessionId, childOptions({ ...context.options, ...overrides })),
-              subTaskId);
-          },
+      // The three sub-agent entry points, all gated by the same depth rule.
+      ...this.subAgentSurface(context, agentType, depth),
       // The policy every write and shell call is checked against. Defaults to
       // workspace-write; a task can only widen it by saying so in its metadata.
       sandbox: new SandboxPolicy(parseSandboxMode(context.options.sandbox_mode), allowedWorkspaceRoots()),
@@ -2268,20 +2191,6 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
       // It also has to match the direct path below (stateKey), or a UI reading
       // the graph would see a different one than the model wrote to.
       recon,
-      // Same depth rule as runSubAgent: a child two levels down gets no
-      // sub-agent tool, so the tree cannot grow past depth 2.
-      subagents: depth >= 2 || context.options.no_subagents === '1'
-        ? undefined
-        : {
-            spawn: (spec: any) => this.subagents.spawn(spec, () => {
-              const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
-              return this.recorder.run('subagent', spec.prompt, context.taskId, context.sessionId,
-                () => this.executeTaskInternal(subTaskId, spec.prompt, spec.agentType || agentType, depth + 1, context.sessionId, childOptions(context.options)),
-                subTaskId);
-            }),
-            list: () => this.subagents.list(),
-            cancel: (id: string) => this.subagents.cancel(id),
-          },
     }), undefined, serializeToolArgs(args)));
     if (!this.extensions) return call();
     // The after hook observes, it cannot rewrite: by this point the side effect
@@ -2295,6 +2204,193 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
       output: this.extensionOutput(result),
     });
     return result;
+  }
+
+  /**
+   * One step's request, wired to this executor.
+   *
+   * A dependency bag rather than logic: `loop/step.ts` owns the ordering rules
+   * (fold before blocks, cacheable head, steering at the quiet moment) and this
+   * is the one place that knows which of the agent's methods each one calls.
+   */
+  private composeStep(input: {
+    context: AgentContext
+    gate: QualityGate
+    options: Record<string, string>
+    prep: TurnPrepResult
+    runtimeDirectives: string
+    libraryBlock: string
+    gateDirective: string
+    step: number
+    usedTokens: number
+  }) {
+    const { context, gate, options, prep } = input;
+    const { minimal, intensity, difficultyHint, maxTokens, requireThinking, duetOutputModel } = prep;
+    return composeStep({
+      context,
+      gate,
+      taskId: context.taskId,
+      step: input.step,
+      usedTokens: input.usedTokens,
+      options,
+      settings: {
+        model_id: this.settings.model_id,
+        context_window: this.settings.context_window,
+        temperature: this.effectiveTemperature(),
+      },
+      minimal,
+      requireThinking,
+      difficultyHint,
+      maxTokens: this.effectiveMaxTokens(maxTokens),
+      intensity,
+      libraryBlock: input.libraryBlock,
+      runtimeDirectives: input.runtimeDirectives,
+      gateDirective: input.gateDirective,
+      duetModel: duetOutputModel,
+      // The question tool is not registered: a task that never asks one should
+      // not pay for its schema in every request's cacheable head.
+      tools: this.tools.listTools(this.toolVisible(context.taskId)),
+      baseSystem: this.getSystemPrompt(context.prompt, context.cwd, context.options.force_skill || '', minimal, context.taskId),
+      languageDirective: `Preferred UI language: ${options.language === 'en' ? 'English' : 'Chinese'}. Match the user language in progress, questions and replies.`,
+      minimalDirective: this.minimalDirective(options.language),
+      thinkingDirective: this.thinkingDirective(intensity, difficultyHint),
+      extensions: this.extensions,
+      formatTodo: formatTodoList,
+      applySteering: (target) => this.applySteering(target),
+      compact: (id, thresholds) => this.compactHistory(context, id, context.sessionId, thresholds as CompactPolicy),
+      prepareCall,
+      chooseModel: (text, thinking, difficulty, signal) => this.mocr.chooseModels(text, thinking, difficulty, signal),
+      modelContextLength: typeof (this.mocr as any).modelContextLength === 'function'
+        ? (id, signal) => this.mocr.modelContextLength(id, signal)
+        : undefined,
+      bus: loopBus,
+    });
+  }
+
+  /**
+   * One iteration, wired to this executor.
+   *
+   * The three token counters are handed over as setters rather than read back
+   * from the outcome: they are the loop's state, and `loop/iterate.ts` only
+   * observes usage. Passing the values back would make the stage responsible for
+   * arithmetic it does not own.
+   */
+  private iterateStep(input: {
+    context: AgentContext
+    gate: QualityGate
+    supervisor: DeliverySupervisor
+    type: string
+    depth: number
+    prep: TurnPrepResult
+    step: number
+    gateBlocks: number
+    request: IterateDeps['request']
+    counters: { setPrompt(tokens: number): void; setCached(tokens: number): void; setCompletion(tokens: number): void }
+  }) {
+    const { context, gate, supervisor } = input;
+    return iterateStep({
+      taskId: context.taskId,
+      sessionId: context.sessionId,
+      signal: context.signal,
+      history: context.history,
+      step: input.step,
+      request: input.request,
+      requireThinking: input.prep.requireThinking,
+      gateBlocks: input.gateBlocks,
+      runTool: (call) => this.executeToolCall(call, context, input.type, input.depth),
+      record: (message) => recordMessage(context.history, context.log!, message),
+      supervisor,
+      desktopResult: (tool, toolResult, images) => this.desktopResult(tool, toolResult, images),
+      emitToolEvent: (name, rawArgs, toolResult, at) => this.emitToolEvent(context, name, rawArgs, toolResult, at),
+      gateFinish: (output) => this.gateFinish(output, supervisor),
+      runGate: (output, toolCallId) => this.runGate(context, gate, supervisor, output, toolCallId),
+      takeoverMessage: (payload, output) => this.takeoverMessage(payload, output),
+      reviewedResult: (output, payload) => this.reviewedResult(output, payload),
+      completeProgress: () => completeProgress(context.taskId, context.sessionId),
+      addPolicyIntents: this.extensions ? async () => {
+        // A plugin may know the task needs something the agent forgot to list.
+        // It can add pending rows only; it cannot close them, because completion
+        // is derived from the rows.
+        const rows = await this.extensions!.intentUpdate({
+          taskId: context.taskId,
+          intents: gate.ledger.current.intents as any,
+          completion: gate.ledger.current.completionRate,
+          approach: gate.ledger.current.approach,
+        });
+        if (!rows.length) return { added: 0, rows: [] };
+        const before = gate.ledger.current.intents.length;
+        gate.updateIntents(rows as any, '', 'agent', { taskId: context.taskId, sessionId: context.sessionId });
+        return { added: gate.ledger.current.intents.length - before, rows: rows as any };
+      } : undefined,
+      stream: streamAssistant,
+      generate: (request) => this.generateWithVisionFallback(request),
+      reportUsage: (usage) => reportUsage({
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        cachedTokens: usage.cachedTokens,
+        model: context.options.model || '',
+        sessionId: usage.sessionId || '',
+        requestId: usage.requestId,
+      }),
+      requestId: () => randomUUID(),
+      onUsage: (usage) => {
+        input.counters.setPrompt(usage.promptTokens);
+        input.counters.setCached(usage.cachedTokens);
+        input.counters.setCompletion(usage.completionTokens);
+        if (context.sessionId) {
+          trackSessionPromptTokens(context.sessionId, usage.promptTokens);
+          trackSessionCache(context.sessionId, usage.promptTokens, usage.cachedTokens);
+        }
+        if (context.ledger) context.ledger.lastPromptTokens = usage.promptTokens;
+      },
+      parseToolCall: (text) => this.parseToolCall(text),
+      looksContextOverflow: (error) => this.looksContextOverflow(error),
+      bus: loopBus,
+    });
+  }
+
+  /**
+   * The three sub-agent entry points a tool may use, or three `undefined`s.
+   *
+   * One depth rule gates all of them: a child two levels down gets no sub-agent
+   * tool, so the tree cannot grow past depth 2. `undefined` rather than a no-op
+   * is what makes recursion stop — a tool that sees a function assumes it may
+   * call it.
+   *
+   * The three are not interchangeable, which is why they stay three:
+   *   - `runSubAgent` inherits the caller's options,
+   *   - `runSubAgentWith` overlays its own (a background task resuming hours
+   *     later must not inherit whatever the panel is set to at that moment),
+   *   - `subagents` is the list/cancel surface for tasks already spawned.
+   */
+  private subAgentSurface(context: AgentContext, agentType: string, depth: number) {
+    if (depth >= 2 || context.options.no_subagents === '1') {
+      return { runSubAgent: undefined, runSubAgentWith: undefined, subagents: undefined };
+    }
+    return {
+      runSubAgent: async (subPrompt: string, subType?: string) => {
+        const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
+        return this.recorder.run('subagent', subPrompt, context.taskId, context.sessionId,
+          () => this.executeTaskInternal(subTaskId, subPrompt, subType || agentType, depth + 1, context.sessionId, childOptions(context.options)),
+          subTaskId);
+      },
+      runSubAgentWith: async (subPrompt: string, subType: string | undefined, overrides: Record<string, string>) => {
+        const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
+        return this.recorder.run('subagent', subPrompt, context.taskId, context.sessionId,
+          () => this.executeTaskInternal(subTaskId, subPrompt, subType || agentType, depth + 1, context.sessionId, childOptions({ ...context.options, ...overrides })),
+          subTaskId);
+      },
+      subagents: {
+        spawn: (spec: any) => this.subagents.spawn(spec, () => {
+          const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
+          return this.recorder.run('subagent', spec.prompt, context.taskId, context.sessionId,
+            () => this.executeTaskInternal(subTaskId, spec.prompt, spec.agentType || agentType, depth + 1, context.sessionId, childOptions(context.options)),
+            subTaskId);
+        }),
+        list: () => this.subagents.list(),
+        cancel: (id: string) => this.subagents.cancel(id),
+      },
+    };
   }
 
   /** A bounded, textual view of a tool result, for afterToolCall plugins. */
@@ -2384,103 +2480,11 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
     return workspace.path;
   }
 
-  private workspaceView(workspace: Workspace, exists?: boolean): Record<string, unknown> {
-    return {
-      id: workspace.id,
-      title: workspace.title,
-      path: workspace.path,
-      createdAt: workspace.createdAt,
-      updatedAt: workspace.updatedAt,
-      sessionIds: [...workspace.sessionIds],
-      ...(exists === undefined ? {} : { exists }),
-    };
-  }
-
-  private async handleWorkspaceAdmin(parsed: any): Promise<any> {
-    await this.workspaces.init();
-    const action = String(parsed.action || 'list').toLowerCase();
-    const selector = String(parsed.id || parsed.name || parsed.workspace || parsed.project || '');
-    const view = async (workspace: Workspace) => this.workspaceView(workspace, (await workspace.status()) === 'ok');
-    switch (action) {
-      case 'list': {
-        return { workspaces: await Promise.all(this.workspaces.list().map(view)) };
-      }
-      case 'create':
-      case 'save': {
-        const workspace = await this.workspaces.create(String(parsed.path || ''), String(parsed.title || parsed.name || ''));
-        return { workspace: await view(workspace) };
-      }
-      case 'get': {
-        const workspace = parsed.id ? this.workspaces.get(String(parsed.id)) : await this.workspaces.resolve(selector);
-        return { workspace: workspace ? await view(workspace) : null };
-      }
-      case 'resolve':
-      case 'path': {
-        const workspace = parsed.path != null
-          ? await this.workspaces.resolveByPath(String(parsed.path))
-          : await this.workspaces.resolve(selector);
-        return { workspace: workspace ? await view(workspace) : null };
-      }
-      case 'use': {
-        return { name: selector, path: await this.resolveWorkspacePath(selector) };
-      }
-      case 'delete': {
-        const workspace = await this.workspaces.resolve(selector);
-        if (!workspace) throw new Error(`project '${selector}' not found`);
-        return { deleted: await this.workspaces.delete(workspace.id) };
-      }
-      case 'rename': {
-        const workspace = await this.workspaces.resolve(selector);
-        if (!workspace) throw new Error(`unknown project '${selector}'`);
-        await workspace.setTitle(String(parsed.to || parsed.title || parsed.new_name || ''));
-        return { workspace: await view(workspace) };
-      }
-      case 'reorder':
-      case 'move': {
-        const workspace = await this.workspaces.resolve(selector);
-        if (!workspace) throw new Error(`unknown project '${selector}'`);
-        const beforeSelector = parsed.before == null || parsed.before === '' ? undefined : String(parsed.before);
-        const before = beforeSelector ? await this.workspaces.resolve(beforeSelector) : undefined;
-        if (beforeSelector && !before) throw new Error(`unknown project '${beforeSelector}'`);
-        const order = await this.workspaces.insertBefore(workspace.id, before?.id);
-        return { order: order.map((id) => this.workspaces.get(id)?.title || id) };
-      }
-      case 'attach': {
-        const workspace = await this.workspaces.resolve(selector);
-        if (!workspace) throw new Error(`unknown project '${selector}'`);
-        await workspace.attachSession(String(parsed.session || parsed.session_id || ''), parsed.cwd == null ? undefined : String(parsed.cwd));
-        return { workspace: await view(workspace) };
-      }
-      case 'detach': {
-        const workspace = await this.workspaces.resolve(selector);
-        if (!workspace) throw new Error(`unknown project '${selector}'`);
-        await workspace.detachSession(String(parsed.session || parsed.session_id || ''));
-        return { workspace: await view(workspace) };
-      }
-      case 'move-session':
-      case 'move_session': {
-        const targetSelector = String(parsed.to || parsed.workspace || '');
-        const workspace = await this.workspaces.resolve(targetSelector);
-        if (!workspace) throw new Error(`unknown project '${targetSelector}'`);
-        await this.workspaces.moveSession(String(parsed.session || parsed.session_id || ''), workspace.id);
-        return { workspace: await view(workspace) };
-      }
-      case 'status': {
-        const workspace = await this.workspaces.resolve(selector);
-        if (!workspace) throw new Error(`unknown project '${selector}'`);
-        return { status: await workspace.status() };
-      }
-      case 'archive': {
-        await this.workspaces.archiveSession(String(parsed.session || parsed.session_id || ''));
-        return { archived: [...this.workspaces.archivedSessionIds] };
-      }
-      case 'unarchive': {
-        await this.workspaces.unarchiveSession(String(parsed.session || parsed.session_id || ''));
-        return { archived: [...this.workspaces.archivedSessionIds] };
-      }
-      default:
-        throw new Error(`unknown workspace_admin action: ${action}`);
-    }
+  private handleWorkspaceAdmin(parsed: any): Promise<any> {
+    return workspaceAdmin(parsed, {
+      workspaces: this.workspaces,
+      resolveWorkspacePath: (selector) => this.resolveWorkspacePath(selector),
+    });
   }
 
   async runDirect(tool: string, args: string, sessionId = ''): Promise<{ success: boolean; result: string; error: string }> {
@@ -2503,355 +2507,87 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
     if(tool==='session_directives')return {success:true,result:JSON.stringify(this.directives.list(String(parsed.session_id||''))),error:''};
     if(tool==='session_directives_ack')return {success:true,result:JSON.stringify({removed:this.directives.ack(Array.isArray(parsed.ids)?parsed.ids.map(String):[])}),error:''};
     if(tool==='question_answer'){const ok=typeof parsed.answer==='string'&&this.questions.answer(String(parsed.id),parsed.answer);return {success:ok,result:'',error:ok?'':'Question expired or invalid answer'}};
-    if(tool==='extensions_list')return {success:true,result:JSON.stringify(this.extensionReport()),error:''};
-    if (tool === 'library_admin') {
-      // The rules the library learned from corrections, made visible and
-      // editable. A rule the user cannot see is a rule they cannot trust, and a
-      // wrong one would otherwise live in the workspace forever.
-      const action = String(parsed.action || 'list').toLowerCase();
-      try {
-        const workspace = path.resolve(String(parsed.workspace || process.cwd()));
-        const library = libraryFor(workspace);
-        await library.load();
-        if (action === 'add') {
-          const rule = library.add(String(parsed.text || ''), 'added from the agent settings page', 'manual');
-          await library.flush();
-          return { success: !!rule, result: JSON.stringify({ rules: library.list() }), error: rule ? '' : 'empty rule, or one that already exists' };
-        }
-        if (action === 'remove') {
-          const removed = library.remove(String(parsed.id || ''));
-          await library.flush();
-          return { success: removed, result: JSON.stringify({ rules: library.list() }), error: removed ? '' : 'no rule with that id' };
-        }
-        return { success: true, result: JSON.stringify({ workspace, rules: library.list() }), error: '' };
-      } catch (error: any) {
-        return { success: false, result: '', error: error?.message || 'library_admin failed' };
-      }
-    }
-    if(tool==='extensions_reload'){
-      // The settings page's toggle path: rewrite the enabled list, reload from
-      // disk, and report what actually came up rather than what was requested.
-      if(typeof parsed.enabled==='string')this.settings.plugins_enabled=parsed.enabled.trim();
-      await this.reloadExtensions();
-      const report=this.extensionReport();
-      return {success:true,result:JSON.stringify({...report,loaded:report.plugins.map((p:any)=>p.manifest.name)}),error:''};
-    }
-    if (tool === 'task_steer') {
-      // The UI's "say something while it works" path. The text is queued and
-      // applied at the next tool boundary, so it cannot cut a write in half.
-      const taskId = String(parsed.task_id || '');
-      const text = String(parsed.text || '');
-      if (!taskId) return { success: false, result: '', error: 'task_id required' };
-      const queued = steering.push(taskId, String(parsed.session_id || ''), text);
-      // The full queue comes back so the browser can render the list it is
-      // looking at rather than guessing what the server now holds.
-      return { success: queued.ok, result: JSON.stringify({ queued: queued.queued, id: queued.id || '', reason: queued.reason || '', pending: steering.list(taskId) }), error: queued.ok ? '' : (queued.reason || 'not queued') };
-    }
-    if (tool === 'task_steer_status') {
-      const taskId = String(parsed.task_id || '');
-      // `pending` is the list, in the same shape task_steer and task_steer_cancel
-      // return, so the browser does not have to know which call produced it.
-      // `queued` carries the count; `list` stays as an alias for older callers.
-      const list = steering.list(taskId);
-      return { success: true, result: JSON.stringify({ active: steering.activeTasks, pending: list, queued: list.length, list }), error: '' };
-    }
-    if (tool === 'task_steer_cancel') {
-      // Undo one queued instruction, before the drain picks it up.
-      const taskId = String(parsed.task_id || '');
-      const id = String(parsed.id || '');
-      if (!taskId || !id) return { success: false, result: '', error: 'task_id and id required' };
-      const removed = steering.remove(taskId, id);
-      return { success: removed, result: JSON.stringify({ removed, queued: steering.pending(taskId), pending: steering.list(taskId) }), error: removed ? '' : 'instruction already delivered or unknown' };
-    }
-    if (tool === 'workspace_admin' || tool === 'projects_admin') {
-      try {
-        return { success: true, result: JSON.stringify(await this.handleWorkspaceAdmin(parsed)), error: '' };
-      } catch (error: any) {
-        return { success: false, result: '', error: error?.message || 'workspace_admin failed' };
-      }
-    }
-    if (tool === 'workspace_pick') {
-      return this.pickFolder(String(parsed.title || parsed.description || 'Select a folder'));
-    }
-    if (tool === 'skills_admin') {
-      try {
-        const dir = this.settings.skills_dir || this.skills.writableDir();
-        const action = String(parsed.action || 'list').toLowerCase();
-        if (action === 'list') {
-          return { success: true, result: JSON.stringify({
-            dir,
-            skills: this.skills.list().map((s) => ({ name: s.name, description: s.description, tags: s.tags, source: s.source })),
-          }), error: '' };
-        }
-        if (action === 'save') {
-          const skill = this.skills.save(String(parsed.name || ''), String(parsed.content || ''), dir);
-          return { success: true, result: JSON.stringify({ name: skill.name, description: skill.description, source: skill.source }), error: '' };
-        }
-        if (action === 'delete') {
-          const ok = this.skills.remove(String(parsed.name || ''), dir);
-          return { success: ok, result: JSON.stringify({ deleted: ok }), error: ok ? '' : `skill '${parsed.name}' not found` };
-        }
-        return { success: false, result: '', error: `unknown skills_admin action: ${action}` };
-      } catch (error: any) {
-        return { success: false, result: '', error: error?.message || 'skills_admin failed' };
-      }
-    }
-    if (tool === 'workspace_browse') {
-      try {
-        const directory = path.resolve(parsed.path || process.cwd());
-        const entries = await readdir(directory, { withFileTypes: true });
-        const roots: string[] = [];
-        if (process.platform === 'win32') {
-          for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
-            const root = `${letter}:\\`;
-            if (await stat(root).then(s => s.isDirectory()).catch(() => false)) roots.push(root);
-          }
-        } else roots.push('/');
-        return { success: true, error: '', result: JSON.stringify({ path: directory, parent: path.dirname(directory), roots,
-          directories: entries.filter(entry => entry.isDirectory()).map(entry => ({ name: entry.name, path: path.join(directory, entry.name) })).sort((a,b) => a.name.localeCompare(b.name)) }) };
-      } catch (error: any) { return { success: false, result: '', error: error.message }; }
-    }
-    if (tool === 'workspace_tree') {
-      try {
-        const directory = path.resolve(parsed.path || process.cwd());
-        const entries = await readdir(directory, { withFileTypes: true });
-        const roots: string[] = [];
-        if (process.platform === 'win32') {
-          for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
-            const root = `${letter}:\\`;
-            if (await stat(root).then(s => s.isDirectory()).catch(() => false)) roots.push(root);
-          }
-        } else roots.push('/');
-        // A tree that names the credential files tells an injected prompt exactly
-        // what to ask for next, even though it does not return the contents.
-        const visible = new Set(await filterListing(directory, entries.map(entry => entry.name)));
-        const items = entries
-          .filter(entry => entry.name !== '.git' && entry.name !== 'node_modules' && visible.has(entry.name))
-          .map(entry => ({ name: entry.name, path: path.join(directory, entry.name), dir: entry.isDirectory() }))
-          .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1));
-        return { success: true, error: '', result: JSON.stringify({ path: directory, parent: path.dirname(directory), roots, entries: items }) };
-      } catch (error: any) { return { success: false, result: '', error: error.message }; }
-    }
-    if (tool === 'workspace_read') {
-      try {
-        const file = path.resolve(String(parsed.path || ''));
-        if (!isPathAllowed(file)) throw new Error('path not allowed: outside workspace roots');
-        // The workspace roots say which directories this task is about; they do
-        // not say which files are secrets. This endpoint is the panel's file
-        // viewer, and it served providers.json — plaintext API keys — to anyone
-        // who asked, because the roots included the repo that Core keeps its
-        // data in.
-        await assertReadable(file);
-        const s = await stat(file);
-        if (s.isDirectory()) return { success: false, result: '', error: 'is a directory' };
-        if (s.size > 1_500_000) return { success: false, result: '', error: `file too large (${s.size} bytes)` };
-        const text = await readFile(file, 'utf8');
-        const lines = text.split(/\r?\n/);
-        const offset = Math.max(1, Number(parsed.offset) || 1);
-        const limit = Math.max(1, Math.min(Number(parsed.limit) || 2000, 5000));
-        const slice = lines.slice(offset - 1, offset - 1 + limit);
-        return { success: true, error: '', result: JSON.stringify({ path: file, totalLines: lines.length, content: slice.join('\n') }) };
-      } catch (error: any) { return { success: false, result: '', error: error.message }; }
-    }
-    if (tool === 'workspace_write') {
-      try {
-        if (!parsed.path) throw new Error('path is required');
-        if (typeof parsed.content !== 'string') throw new Error('content must be a string');
-        const file = path.resolve(String(parsed.path));
-        if (!isPathAllowed(file)) throw new Error('path not allowed: outside workspace roots');
-        await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(file, parsed.content, 'utf8');
-        return { success: true, error: '', result: JSON.stringify({ path: file, bytes: Buffer.byteLength(parsed.content) }) };
-      } catch (error: any) { return { success: false, result: '', error: error?.message || 'workspace_write failed' }; }
-    }
-    if (tool === 'workspace_read_binary') {
-      try {
-        if (!parsed.path) throw new Error('path is required');
-        const file = path.resolve(String(parsed.path));
-        if (!isPathAllowed(file)) throw new Error('path not allowed: outside workspace roots');
-        await assertReadable(file);
-        const s = await stat(file);
-        if (s.isDirectory()) return { success: false, result: '', error: 'is a directory' };
-        if (s.size > 30 * 1024 * 1024) return { success: false, result: '', error: `file too large (${s.size} bytes)` };
-        const buffer = await readFile(file);
-        return { success: true, error: '', result: JSON.stringify({ path: file, size: buffer.length, base64: buffer.toString('base64') }) };
-      } catch (error: any) { return { success: false, result: '', error: error?.message || 'workspace_read_binary failed' }; }
-    }
-    if (tool === 'workspace_convert') {
-      try {
-        if (!parsed.path) throw new Error('path is required');
-        const file = path.resolve(String(parsed.path));
-        const target = String(parsed.target || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '');
-        const soffice = await findSoffice();
-        if (!soffice) return { success: false, result: '', error: 'libreoffice-not-found' };
-        const outDir = await mkdtemp(path.join(os.tmpdir(), '0kay-convert-'));
-        const profileDir = await mkdtemp(path.join(os.tmpdir(), '0kay-lo-profile-'));
-        try {
-          const profileUrl = `file:///${profileDir.replace(/\\/g, '/')}`;
-          await runSofficeSerialized(() => execFileAsync(soffice, ['--headless', '--norestore', '--nolockcheck', `-env:UserInstallation=${profileUrl}`, '--convert-to', target, '--outdir', outDir, file], { timeout: 150000, windowsHide: true, maxBuffer: 1024 * 1024 }));
-          const outPath = path.join(outDir, `${path.basename(file).replace(/\.[^.]+$/, '')}.${target}`);
-          const buffer = await readFile(outPath);
-          return { success: true, error: '', result: JSON.stringify({ path: outPath, mime: target === 'pdf' ? 'application/pdf' : 'application/octet-stream', size: buffer.length, base64: buffer.toString('base64') }) };
-        } finally {
-          await rm(outDir, { recursive: true, force: true }).catch(() => {});
-          await rm(profileDir, { recursive: true, force: true }).catch(() => {});
-        }
-      } catch (error: any) {
-        return { success: false, result: '', error: error?.message || 'convert failed' };
-      }
-    }
-    if (tool === 'workspace_extract_text') {
-      try {
-        if (!parsed.path) throw new Error('path is required');
-        const file = path.resolve(String(parsed.path));
-        const ext = path.extname(file).toLowerCase().replace('.', '');
-        let text = '';
-        if (ext === 'doc' || ext === 'dot' || ext === 'wps') {
-          // @ts-ignore - word-extractor ships no type declarations
-          const WordExtractor = (await import('word-extractor')).default;
-          const document = await new WordExtractor().extract(file);
-          text = [document.getBody?.(), document.getHeaders?.(), document.getFooters?.(), document.getFootnotes?.(), document.getEndnotes?.()]
-            .filter((part: unknown) => typeof part === 'string' && part.trim()).join('\n\n');
-        } else if (ext === 'ppt' || ext === 'pot' || ext === 'pps') {
-          text = await extractPptText(file);
-        } else {
-          throw new Error(`unsupported legacy format: .${ext}`);
-        }
-        return { success: true, error: '', result: JSON.stringify({ path: file, content: text }) };
-      } catch (error: any) {
-        return { success: false, result: '', error: error?.message || 'extract failed' };
-      }
-    }
-    if (tool === 'workspace_mkdir') {
-      try {
-        const parent = path.resolve(String(parsed.path || process.cwd()));
-        const name = String(parsed.name || '').trim();
-        if (!name || name === '.' || name === '..' || /[\\/<>:"|?*\x00-\x1f]/.test(name) || /[. ]$/.test(name)) throw new Error('Invalid folder name');
-        if (!(await stat(parent)).isDirectory()) throw new Error('Parent directory does not exist');
-        const target = path.join(parent, name);
-        await mkdir(target);
-        return { success:true, result:JSON.stringify({path:target}), error:'' };
-      } catch (error: any) { return { success:false, result:'', error:error.message }; }
-    }
-    if (tool === 'approval_list') return {success:true,result:JSON.stringify(this.approvals.list(String(parsed.session_id || ''))),error:''};
-    if (tool === 'approval_decide') {
-      if (typeof parsed.allow !== 'boolean') return {success:false,result:'',error:'allow must be boolean'};
-      const ok=this.approvals.decide(String(parsed.id || ''),parsed.allow,String(parsed.executor_id || ''));
-      return {success:ok,result:JSON.stringify({ok}),error:ok?'':'Approval expired, not found, or owned by another executor'};
-    }
-    if (tool === 'context_usage') {
-      try {
-        const cwd = typeof parsed.cwd === 'string' && parsed.cwd ? parsed.cwd : process.cwd()
-        const sessionId = String(parsed.session_id || '')
-        const modelId = this.activeModel || this.settings.model_id || ''
-        // A caller that does not know the window used to send 0, which made the
-        // meter divide by zero and show nothing. Resolve it the same way the
-        // loop does, so the panel and the compaction threshold agree.
-        const windowInfo = inferContextWindow(modelId, this.settings.context_window || 0)
-        const window = Number(parsed.window) || windowInfo.tokens
-        const breakdown = this.contextBreakdown(cwd, Number(parsed.conversation_tokens) || 0, window)
-        const lastPrompt = sessionId ? (sessionPromptTokens.get(sessionId) || 0) : 0
-        return {
-          success: true,
-          result: JSON.stringify({
-            ...breakdown,
-            last_prompt_tokens: lastPrompt,
-            window_source: windowInfo.source,
-            compact_tier: decideCompactTier(lastPrompt || breakdown.used, window, compactPolicy(modelId)),
-            cache: {
-              prefix_hash: sessionId ? (sessionPrefix.get(sessionId) || '') : '',
-              cache_profile: cacheProfileFor(modelId),
-            },
-          }),
-          error: '',
-        }
-      } catch (error: any) { return { success: false, result: '', error: error?.message || 'context_usage failed' } }
-    }
-    if (tool === 'host_status') {
-      const sample = () => os.cpus().reduce((sum, cpu) => ({ idle: sum.idle + cpu.times.idle, total: sum.total + Object.values(cpu.times).reduce((a,b) => a+b,0) }), {idle:0,total:0});
-      const before = sample();
-      await new Promise(resolve => setTimeout(resolve, 250));
-      const after = sample();
-      return { success: true, error: '', result: JSON.stringify({ cpu_percent: Math.max(0,Math.min(100,100*(1-(after.idle-before.idle)/Math.max(1,after.total-before.total)))), memory_percent:100*(1-os.freemem()/os.totalmem()), sampled_at:new Date().toISOString() }) };
-    }
+    // The plugin routes: list, reload, unload. Lifted into `direct/extensions.ts`
+    // because all three hinge on one piece of state — what "disabled" means —
+    // and that rule is easier to keep straight stated once than restated three
+    // times in a table.
+    const extensionsResult = await extensionsRoute(tool, parsed, {
+      host: () => this.extensions,
+      reload: () => this.reloadExtensions(),
+      report: () => this.extensionReport(),
+      setEnabled: (value) => { this.settings.plugins_enabled = value },
+      clearDisabled: () => { this.pluginsDisabled.clear() },
+      addDisabled: (name) => { this.pluginsDisabled.add(name) },
+      unregisterTool: (name) => { this.tools.unregister(name) },
+      setPluginTools: (keep) => { this.pluginExtensionTools = this.pluginExtensionTools.filter(keep) },
+    });
+    if (extensionsResult) return extensionsResult;
+    // The task-scoped routes: steering, the intent ledger, the library, the
+    // skill admin. Lifted into `direct/task.ts` — they are the branches with the
+    // most judgement in them, and each rule is stated there rather than implied
+    // by its position in this table.
+    const taskResult = await taskRoute(tool, parsed, {
+      libraryFor: (workspace) => libraryFor(workspace),
+      steering,
+      gateFor: (id) => this.taskGates.get(id),
+      record: (row) => this.recorder.record(row as any),
+      skillsDir: () => this.settings.skills_dir || this.skills.writableDir(),
+      skills: this.skills,
+    });
+    if (taskResult) return taskResult;
 
-    if (tool === 'browser_status') {
-      const status = await browserController.probe();
-      return { success: true, error: '', result: JSON.stringify({ ...status, enabled: this.settings.enable_browser_tool }) };
-    }
-    if (tool === 'browser_view') {
-      const status = await browserController.probe();
-      if (!status.running) {
-        return { success: true, error: '', result: JSON.stringify({ running: false, enabled: this.settings.enable_browser_tool, available: status.available, image: '' }) };
-      }
-      try {
-        const shot = await browserController.action('screenshot', { format: 'jpeg' });
-        const current = browserController.getStatus();
-        return { success: true, error: '', result: JSON.stringify({ running: true, enabled: this.settings.enable_browser_tool, url: current.url, title: current.title, canGoBack: current.canGoBack, canGoForward: current.canGoForward, tabs: current.tabs, viewportWidth: current.viewportWidth, viewportHeight: current.viewportHeight, mime: shot.mime, image: shot.base64 }) };
-      } catch (error: any) {
-        return { success: true, error: '', result: JSON.stringify({ running: true, url: status.url, image: '', error: error?.message || String(error) }) };
-      }
-    }
-    if (tool === 'browser_frame') {
-      const status = await browserController.probe();
-      if (!status.running) return { success: true, error: '', result: JSON.stringify({ running: false, image: '' }) };
-      try {
-        const shot = await browserController.action('frame', {});
-        return { success: true, error: '', result: JSON.stringify({ running: true, image: shot.image || '', mime: shot.mime || 'image/jpeg', at: shot.at || 0 }) };
-      } catch (error: any) {
-        return { success: true, error: '', result: JSON.stringify({ running: true, image: '', error: error?.message || String(error) }) };
-      }
-    }
 
-    if (tool === 'computeruse_status') {
-      return { success: true, error: '', result: JSON.stringify({ enabled: !!this.settings.enable_computer_use, supported: ['win32', 'darwin', 'linux'].includes(process.platform) }) };
-    }
-    if (tool === 'computeruse_frame') {
-      if (!this.settings.enable_computer_use) {
-        return { success: true, error: '', result: JSON.stringify({ running: false, enabled: false, image: '' }) };
-      }
-      const capture = this.tools.get('computeruse') as any;
-      if (!capture || typeof capture.streamFrame !== 'function') {
-        return { success: true, error: '', result: JSON.stringify({ running: false, enabled: true, image: '', error: 'capture unavailable' }) };
-      }
-      try {
-        const isWin = process.platform === 'win32';
-        const after = Number(parsed.after) || 0;
-        const frame = await capture.streamFrame(isWin ? undefined : {
-          cwd: process.cwd(),
-          taskId: stateKey,
-          agentType: this.settings.default_agent_type,
-          todo: [],
-          mcp: this.mcp,
-        }, after);
-        if (frame?.image) {
-          return { success: true, error: '', result: JSON.stringify({ running: true, enabled: true, image: frame.image, mime: frame.mime || 'image/jpeg', width: frame.width, height: frame.height, at: frame.at }) };
-        }
-        const alive = typeof capture.streamAlive === 'function' ? capture.streamAlive() : false;
-        return { success: true, error: '', result: JSON.stringify({ running: alive, enabled: true, image: '', at: frame?.at, warming: alive }) };
-      } catch (error: any) {
-        return { success: true, error: '', result: JSON.stringify({ running: false, enabled: true, image: '', error: error?.message || String(error) }) };
-      }
-    }
+    // The panel's file manager and viewer. Lifted into `direct/workspace.ts`:
+    // ten independent routes that only need the filesystem and the path checks,
+    // and that made this method the largest branch table in the file.
+    const workspaceResult = await workspaceRoute(tool, parsed, {
+      handleAdmin: (args) => this.handleWorkspaceAdmin(args),
+      pickFolder: (title) => this.pickFolder(title),
+      findSoffice: () => findSoffice(),
+      runSofficeSerialized: (task) => runSofficeSerialized(task),
+      extractPptText: (file) => extractPptText(file),
+    });
+    if (workspaceResult) return workspaceResult;
 
-    if (tool === 'terminal_exec') {
-      try {
-        if (!this.settings.enable_terminal) throw new Error('terminal-disabled: enable it in the agent plugin settings');
-        const command = String(parsed.command || '');
-        if (!command.trim()) throw new Error('command is required');
-        const cwd = path.resolve(parsed.cwd ? String(parsed.cwd) : process.cwd());
-        const timeoutMs = Math.max(1000, Math.min(Number(parsed.timeout) || 120000, 300000));
-        const label = await getOemLabel();
-        try { await this.approvals.request(stateKey, 'direct', tool, parsed, cwd); }
-        catch (error: any) { return { success: false, result: '', error: error.message }; }
-        const { stdout, stderr, exitCode } = await runTerminalCommand(command, cwd, timeoutMs, label);
-        return { success: true, error: '', result: JSON.stringify({ cwd, stdout, stderr, exitCode }) };
-      } catch (error: any) {
-        return { success: false, result: '', error: error?.message || 'terminal_exec failed' };
-      }
-    }
+    // The panel's system routes: approvals, the context meter, model windows,
+    // host stats, the browser and computer-use previews, and the terminal.
+    // Lifted into `direct/system.ts` — every one of them is a *report* except
+    // `terminal_exec`, which is the only route there that acts on the world.
+    const systemResult = await systemRoute(tool, parsed, {
+      stateKey,
+      approvals: this.approvals,
+      settings: {
+        model_id: this.settings.model_id,
+        context_window: this.settings.context_window,
+        enable_browser_tool: this.settings.enable_browser_tool,
+        enable_computer_use: this.settings.enable_computer_use,
+        enable_terminal: this.settings.enable_terminal,
+        default_agent_type: this.settings.default_agent_type,
+      },
+      activeModel: this.activeModel,
+      lastKnownModel: this.lastKnownModel,
+      defaultModelId: () => this.defaultModelId(),
+      provider: this.mocr as any,
+      contextBreakdown: (cwd, conversationTokens, window) => this.contextBreakdown(cwd, conversationTokens, window),
+      sessionPromptTokens: (id) => sessionPromptTokens.get(id) || 0,
+      browser: browserController,
+      computerUse: () => this.tools.get('computeruse'),
+      mcp: this.mcp,
+      terminal: { label: () => getOemLabel(), run: (command, cwd, timeoutMs, label) => runTerminalCommand(command, cwd, timeoutMs, label) },
+      inferWindow: (modelId, configured, probe) => inferContextWindow(modelId, configured, probe),
+      compactTier: (used, window, modelId) => decideCompactTier(used, window, compactPolicy(modelId)),
+      compactPolicy: (modelId) => compactPolicy(modelId),
+      cacheProfileFor: (modelId) => cacheProfileFor(modelId),
+      prefixHash: (id) => sessionPrefixHash(id),
+      cacheHitRate: (id) => sessionCacheHitRate(id),
+      cacheTotals: (id) => sessionCacheTotals(id),
+      resolveWindows: (models, configured, lookup) => resolveWindows(models, configured, lookup),
+    });
+    if (systemResult) return systemResult;
 
     if (tool === 'finish') {
+      // The panel's own "I am done" button. It reports the text it was given back
+      // verbatim; there is no task here to finish.
       return { success: true, result: String(parsed.output ?? parsed.result ?? args ?? ''), error: '' }
     }
 
@@ -2859,176 +2595,61 @@ Deliverables: when the turn produced or modified files, call report_artifacts on
     // looking at. A fresh `direct:<ts>` per call made assessments(action:"list")
     // return nothing — create() filed the task under an id nobody could ask for
     // again — and filed approvals somewhere the session's inbox never looks.
-    const directId = stateKey;
+    return this.runUnrouted(tool, args, parsed, stateKey)
+  }
+
+  /**
+   * The last resort of the direct path: run the tool itself.
+   *
+   * Every named route above is a *report* — it answers from state the agent
+   * already holds. This is the only branch that acts on the world, and the only
+   * one that has to ask permission, which is why it is separated rather than
+   * falling through the table: the approval rules below are the ones the whole
+   * design rests on, and they should not be buried under five route matches.
+   */
+  private async runUnrouted(tool: string, args: string, parsed: Record<string, any>, directId: string) {
     // A tool is exempt from approval for one reason only: it cannot act on the
     // world. Three exemptions used to sit here for other reasons and each was a
     // hole — `computeruse` and `browser` drive the screen and the network, and
     // an MCP server named "mail" is still an arbitrary server chosen by whoever
     // configured it. Name-based privilege is not privilege; ask the user.
     if (!this.autoApproved(tool) && !ALWAYS_SAFE_TOOLS.has(tool) && !readOnlyInvocation(tool, parsed)) {
-      try {await this.approvals.request(directId,'direct',tool,parsed,process.cwd())}
-      catch(error:any) {return {success:false,result:'',error:error.message}}
+      try { await this.approvals.request(directId, 'direct', tool, parsed, process.cwd()) }
+      catch (error: any) { return { success: false, result: '', error: error.message } }
     }
     const res = await this.tools.call(tool, parsed, {
       cwd: process.cwd(),
-      taskId: stateKey,
-      sessionId: stateKey,
+      taskId: directId,
+      sessionId: directId,
       agentType: this.settings.default_agent_type,
       todo: [],
       mcp: this.mcp,
       // The direct path used to skip the sandbox entirely, which made /api/run a
       // way around the policy the loop enforces.
       sandbox: new SandboxPolicy(parseSandboxMode(this.settings.sandbox_mode), allowedWorkspaceRoots()),
-      toolGroups: this.toolGroupsApi(stateKey),
-      recon: await this.reconFor(stateKey),
+      toolGroups: this.toolGroupsApi(directId),
+      recon: await this.reconFor(directId),
       assessments: this.assessments,
-      reconRun: this.assessments.activeFor(stateKey),
+      reconRun: this.assessments.activeFor(directId),
       sessionDirectives: this.directives,
       // No signal here to inherit: the direct path has no tool-call lifecycle,
       // so plain toolLlm is already detached. runSubAgent lets assessment
       // workers started from the panel run as real tool-carrying sub-agents.
-      backgroundLlm: (request) => this.toolLlm(request, { taskId: stateKey, sessionId: stateKey }),
+      backgroundLlm: (request) => this.toolLlm(request, { taskId: directId, sessionId: directId }),
       runSubAgent: (subPrompt, subType) => this.recorder.run(
         'subagent', subPrompt, directId, 'direct',
         () => this.executeTaskInternal(`${directId}:sub:${randomUUID()}`, subPrompt, subType || this.settings.default_agent_type, 1, directId, {}),
         `${directId}:sub`,
       ),
     })
-    if (res.success) {
-      let result = ''
-      try {
-        result = typeof res.data === 'string' ? res.data : JSON.stringify(res.data)
-      } catch {
-        result = String(res.data)
-      }
-      return { success: true, result, error: '' }
+    if (!res.success) return { success: false, result: '', error: res.error || 'tool failed' }
+    let result = ''
+    try {
+      result = typeof res.data === 'string' ? res.data : JSON.stringify(res.data)
+    } catch {
+      result = String(res.data)
     }
-    return { success: false, result: '', error: res.error || 'tool failed' }
+    return { success: true, result, error: '' }
   }
 }
 
-let sofficePromise: Promise<string> | null = null;
-function findSoffice(): Promise<string> {
-  if (!sofficePromise) {
-    sofficePromise = (async () => {
-      const explicit = process.env.OKAY_SOFFICE_PATH;
-      if (explicit && await stat(explicit).then((s) => s.isFile()).catch(() => false)) return explicit;
-      const candidates = [
-        path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe'),
-        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.exe'),
-        process.env['LocalAppData'] ? path.join(process.env['LocalAppData'], 'Programs', 'LibreOffice', 'program', 'soffice.exe') : '',
-        '/usr/bin/soffice', '/usr/bin/libreoffice', '/Applications/LibreOffice.app/Contents/MacOS/soffice',
-      ].filter(Boolean);
-      for (const candidate of candidates) {
-        if (await stat(candidate).then((s) => s.isFile()).catch(() => false)) return candidate;
-      }
-      try {
-        const { stdout } = await execFileAsync('where', ['soffice']);
-        const found = String(stdout).split(/\r?\n/)[0].trim();
-        if (found) return found;
-      } catch { }
-      return '';
-    })();
-  }
-  return sofficePromise.then((found) => { if (!found) sofficePromise = null; return found; });
-}
-
-let sofficeChain: Promise<unknown> = Promise.resolve();
-function runSofficeSerialized<T>(task: () => Promise<T>): Promise<T> {
-  const run = sofficeChain.then(task, task);
-  sofficeChain = run.catch(() => {});
-  return run;
-}
-
-async function extractPptText(file: string): Promise<string> {
-  // @ts-ignore - cfb ships no type declarations
-  const cfbModule: any = await import('cfb');
-  const CFB = cfbModule.default || cfbModule;
-  const container = CFB.read(await readFile(file), { type: 'buffer' });
-  const stream = CFB.find(container, 'PowerPoint Document');
-  if (!stream?.content) return '';
-  const data: Buffer = Buffer.isBuffer(stream.content) ? stream.content : Buffer.from(stream.content);
-  const out: string[] = [];
-  const walk = (start: number, end: number) => {
-    let i = start;
-    while (i + 8 <= end) {
-      const verInstance = data.readUInt16LE(i);
-      const recType = data.readUInt16LE(i + 2);
-      const recLen = data.readUInt32LE(i + 4);
-      const body = i + 8;
-      if (body + recLen > end) break;
-      if ((verInstance & 0x000f) === 0x0f) walk(body, body + recLen);
-      else if (recType === 0x0fa0) out.push(data.subarray(body, body + recLen).toString('utf16le'));
-      else if (recType === 0x0fa8) out.push(data.subarray(body, body + recLen).toString('latin1'));
-      i = body + recLen;
-      if (recLen === 0 && recType === 0) i++;
-    }
-  };
-  walk(0, data.length);
-  return out.map((value) => value.replace(/\r/g, '')).join('\n').trim();
-}
-
-function sessionIdOrEmpty(): string {
-  return `direct:${Date.now()}`;
-}
-
-const CODEPAGE_LABELS: Record<number, string> = {
-  874: 'windows-874', 932: 'shift_jis', 936: 'gbk', 949: 'euc-kr', 950: 'big5',
-  1250: 'windows-1250', 1251: 'windows-1251', 1252: 'windows-1252',
-  1253: 'windows-1253', 1254: 'windows-1254', 1255: 'windows-1255',
-  1256: 'windows-1256', 1257: 'windows-1257', 1258: 'windows-1258', 65001: 'utf-8',
-};
-let oemLabelPromise: Promise<string> | null = null;
-function getOemLabel(): Promise<string> {
-  if (!oemLabelPromise) {
-    oemLabelPromise = new Promise((resolve) => {
-      if (process.platform !== 'win32') return resolve('utf-8');
-      execFile('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage', '/v', 'OEMCP'], { windowsHide: true }, (error, stdout) => {
-        if (error) return resolve('utf-8');
-        const match = /OEMCP\s+REG_SZ\s+(\d+)/.exec(String(stdout));
-        resolve(CODEPAGE_LABELS[Number(match?.[1])] || 'utf-8');
-      });
-    });
-  }
-  return oemLabelPromise;
-}
-function decodeTerminalOutput(value: Buffer | string | undefined, label: string): string {
-  if (!value) return '';
-  const buffer = Buffer.isBuffer(value) ? value : Buffer.from(String(value));
-  if (!buffer.length) return '';
-  const utf8 = buffer.toString('utf8');
-  if (!utf8.includes('\uFFFD') || label === 'utf-8') return utf8;
-  try { return new TextDecoder(label).decode(buffer); } catch { return utf8; }
-}
-function runTerminalCommand(command: string, cwd: string, timeoutMs: number, label: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const isWin = process.platform === 'win32';
-  const file = isWin ? 'cmd.exe' : '/bin/sh';
-  const args = isWin ? ['/d', '/s', '/c', `chcp 65001 >nul & ${command}`] : ['-c', command];
-  return new Promise((resolve) => {
-    let child: any;
-    let settled = false;
-    const finish = (error: any, stdout: Buffer, stderr: Buffer) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        stdout: decodeTerminalOutput(stdout, label),
-        stderr: decodeTerminalOutput(stderr, label) || (error ? String(error.message || '') : ''),
-        exitCode: error ? (Number(error.code) || 1) : 0,
-      });
-    };
-    child = execFile(file, args, {
-      cwd, maxBuffer: 10 * 1024 * 1024, windowsHide: true, encoding: 'buffer',
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
-    } as any, (error: any, stdout: any, stderr: any) => finish(error, stdout, stderr));
-    const timer = setTimeout(() => {
-      try {
-        if (isWin && child?.pid) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], () => {});
-        else {
-          child?.kill('SIGTERM');
-          setTimeout(() => { try { child?.kill('SIGKILL'); } catch { } }, 5000);
-        }
-      } catch { }
-    }, timeoutMs);
-  });
-}

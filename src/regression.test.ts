@@ -173,8 +173,13 @@ test('a synchronous subtask shares the parent slot without deadlocking at limit 
   const agent = new Agent();
   (agent as any).recorder.run = async (_k: any, _p: any, _id: any, _s: any, operation: any) => operation();
   agent.applySettings({ model_id: 'mock', max_concurrent_tasks: 1 });
+  let parentTurns = 0;
   (agent as any).mocr = { async *generate(request: any) {
-    if (request.messages[0].content === 'parent' && request.messages.length === 1) {
+    // Match on who is asking, not on how long their history is. The request
+    // carries a trailing volatile block (iteration counter, todo list, ledger) so
+    // `messages.length === 1` no longer means "first turn" — it never really did,
+    // it only happened to hold while the system prompt carried that text instead.
+    if (request.messages[0].content === 'parent' && parentTurns++ === 0) {
       yield { done: true, toolCalls: [{ id: 'child', name: 'task', arguments: JSON.stringify({ prompt: 'child' }) }] };
     } else yield { chunk: 'completed', done: true };
   }};
@@ -238,6 +243,29 @@ test('workspace browser and host sampling return real executor information', asy
   const usage=JSON.parse(host.result);
   assert.ok(usage.cpu_percent>=0 && usage.cpu_percent<=100);
   assert.ok(usage.memory_percent>=0 && usage.memory_percent<=100);
+});
+
+test('browsing a folder that does not exist yet falls back instead of failing', async () => {
+  // The build workspace is `<home>/0kay-agent/<project>/`, and that root does
+  // not exist until the first build makes it. Opening the picker on it used to
+  // fail with `ENOENT: no such file or directory, scandir ...0kay-agent`, which
+  // reads as a broken file manager rather than a folder that is not there yet.
+  const agent = new Agent();
+  const doomed = `definitely-not-created-yet-${Date.now()}`;
+  const missing = path.join(os.homedir(), doomed, 'nested');
+  const response = await agent.runDirect('workspace_browse', JSON.stringify({ path: missing }));
+  assert.equal(response.success, true, response.error);
+  const reply = JSON.parse(response.result);
+  assert.ok(reply.path, 'the picker needs a real folder to show');
+  assert.ok(!reply.path.includes(doomed), 'it must fall back to an existing ancestor');
+  assert.equal(reply.requested, missing, 'the reply still names what was asked for');
+  // The missing list is the segments between the folder shown and the one asked
+  // for — checked by rebuilding the path rather than by naming names, so this
+  // does not depend on whether `0kay-agent` happens to exist on this machine.
+  assert.deepEqual(reply.missing, [doomed, 'nested']);
+  assert.equal(path.join(reply.path, ...reply.missing), missing, 'shown path + missing segments = requested path');
+  assert.ok(reply.build_root.endsWith('0kay-agent'));
+  assert.ok(Array.isArray(reply.directories));
 });
 
 test('workspace_admin manages dsh-style workspaces and tasks resolve them', async () => {
@@ -750,15 +778,23 @@ test('formatTodoList marks statuses and drops cancelled/empty items', () => {
   assert.equal(formatTodoList([]), '');
 });
 
-test('live todo list is injected into the system prompt each iteration', async () => {
+test('live todo list reaches the model each iteration', async () => {
   const agent = new Agent();
   (agent as any).recorder.run = async (_k: any, _p: any, _id: any, _s: any, operation: any) => operation();
   agent.applySettings({ model_id: 'mock' });
-  const systemPrompts: string[] = [];
+  // The todo list is delivered in the request's volatile tail, not the system
+  // prompt. That is the point of the split: the system prompt has to stay
+  // byte-identical across turns or the provider's prefix cache is thrown away,
+  // and a todo list changes every iteration. What must not change is that the
+  // model sees it — so this asserts on everything the request carries.
+  const requests: Array<{ system: string; messages: string }> = [];
   let turn = 0;
   (agent as any).mocr = {
     async *generate(request: any) {
-      systemPrompts.push(String(request.systemPrompt || ''));
+      requests.push({
+        system: String(request.systemPrompt || ''),
+        messages: JSON.stringify(request.messages || []),
+      });
       turn += 1;
       if (turn === 1) {
         yield { done: true, toolCalls: [{ id: 'c1', name: 'todowrite', arguments: JSON.stringify({ todos: [
@@ -772,5 +808,12 @@ test('live todo list is injected into the system prompt each iteration', async (
   };
   const result = await agent.executeTask('todo-prompt', 'test', undefined, { permission_mode: 'full_access' });
   assert.equal(result, 'finished');
-  assert.ok(systemPrompts.some((p) => p.includes('Current todo list') && p.includes('[>] 搭模型') && p.includes('[ ] 出图')));
+  const carried = requests.map((r) => r.system + r.messages);
+  assert.ok(
+    carried.some((p) => p.includes('Current todo list') && p.includes('[>] 搭模型') && p.includes('[ ] 出图')),
+    'the todo list must reach the model, whichever part of the request carries it',
+  );
+  // And the split must hold: the system prompt does not change between turns.
+  assert.equal(requests[0].system, requests[requests.length - 1].system,
+    'the system prompt must be identical across iterations or the prefix cache is lost');
 });

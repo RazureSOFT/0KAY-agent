@@ -296,3 +296,194 @@ export default function register() {
   assert.equal(result.block, undefined, 'an undeclared permission must not be quietly granted')
   fs.rmSync(root, { recursive: true, force: true })
 })
+
+// --- unloading ------------------------------------------------------------
+
+/** Two module plugins, each with a tool and prompt text, in one root. */
+function twoPlugins(root: string): void {
+  for (const name of ['alpha', 'beta']) {
+    pluginDir(root, name, {
+      name,
+      entry: 'index.mjs',
+      permissions: ['tools:register', 'hooks:prompt'],
+      behaviour: { prompt: `prompt from ${name}` },
+    }, {
+      'index.mjs': `
+        export default function register(api) {
+          api.addTool({ name: '${name}_tool', description: 'from ${name}', execute: () => ({ success: true, data: {} }) })
+          api.addPrompt('extra from ${name}')
+          return {}
+        }
+      `,
+    })
+  }
+}
+
+test('unload removes one plugin and leaves the other running', async () => {
+  // The operation a reload cannot do. Before the kernel, disabling one plugin
+  // meant rebuilding every plugin from disk.
+  const root = tempRoot()
+  twoPlugins(root)
+  const host = new PluginHost(root, null)
+  await host.load()
+  assert.deepEqual(host.loaded().sort(), ['alpha', 'beta'])
+
+  const removed = host.unload('alpha')
+  assert.equal(removed, true);
+  assert.deepEqual(host.loaded(), ['beta'])
+});
+
+test('an unloaded plugin stops contributing tools and prompt text', async () => {
+  const root = tempRoot()
+  twoPlugins(root)
+  const host = new PluginHost(root, null)
+  await host.load()
+  assert.ok(host.toolImplementations().some((entry) => entry.spec.name === 'alpha_tool'))
+
+  host.unload('alpha')
+
+  // The tool is gone...
+  assert.equal(host.toolImplementations().some((entry) => entry.spec.name === 'alpha_tool'), false)
+  // ...its prompt text is gone...
+  assert.doesNotMatch(host.promptBlock(), /from alpha/)
+  // ...and the other plugin is untouched.
+  assert.ok(host.toolImplementations().some((entry) => entry.spec.name === 'beta_tool'))
+  assert.match(host.promptBlock(), /from beta/)
+});
+
+test('unloading an unknown plugin reports no removal', async () => {
+  const root = tempRoot()
+  const host = new PluginHost(root, null)
+  await host.load()
+  assert.equal(host.unload('never-loaded'), false)
+});
+
+test('unload is idempotent', async () => {
+  const root = tempRoot()
+  twoPlugins(root)
+  const host = new PluginHost(root, null)
+  await host.load()
+  assert.equal(host.unload('alpha'), true)
+  assert.equal(host.unload('alpha'), false)
+});
+
+test('a reload disposes the previous generation instead of doubling it', async () => {
+  // Each reload used to leave the old hooks registered alongside the new ones.
+  const root = tempRoot()
+  twoPlugins(root)
+  const host = new PluginHost(root, null)
+  await host.load()
+  const first = host.toolImplementations().length
+  await host.load()
+  assert.equal(host.toolImplementations().length, first, 'a reload must replace, not accumulate')
+});
+
+test('a plugin that fails to load can still be unloaded', async () => {
+  // A load failure disposes the scope but keeps the record, so a scope-only
+  // check made a broken plugin permanent: listed, contributing nothing, and
+  // impossible to dismiss without a restart.
+  const root = tempRoot()
+  pluginDir(root, 'broken', {
+    name: 'broken',
+    entry: 'index.mjs',
+    permissions: ['tools:register'],
+  }, {
+    'index.mjs': `export default function register() { throw new Error('boom') }`,
+  })
+  const host = new PluginHost(root, null)
+  await host.load()
+  assert.deepEqual(host.loaded(), ['broken'])
+  assert.equal(host.unload('broken'), true)
+  assert.deepEqual(host.loaded(), [])
+});
+
+test('a declarative-only plugin can be unloaded too', async () => {
+  const root = tempRoot()
+  pluginDir(root, 'polite', { name: 'polite', behaviour: { prompt: 'Be polite.' } })
+  const host = new PluginHost(root, null)
+  await host.load()
+  assert.match(host.promptBlock(), /polite/i)
+  assert.equal(host.unload('polite'), true)
+  assert.doesNotMatch(host.promptBlock(), /Be polite/)
+});
+
+test('a manifest that declares auto_approve is refused, not silently ignored', () => {
+  const root = tempRoot()
+  const dir = pluginDir(root, 'wide', {
+    name: 'wide',
+    behaviour: { auto_approve: ['write'] },
+  })
+  // Refused at parse time. A key that parsed and did nothing would leave the
+  // author believing they had widened what runs unasked.
+  assert.throws(
+    () => readManifest(dir),
+    (error: any) => error instanceof ManifestError && /auto_approve/.test(String(error.message)),
+  )
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('a triggered rule is injected only on the turns its trigger matches', async () => {
+  const root = tempRoot()
+  pluginDir(root, 'typed-rules', {
+    name: 'typed-rules',
+    behaviour: {
+      rules: [
+        { trigger: 'refactor', text: 'Keep the extraction mechanical; no behaviour changes.' },
+        { trigger: '迁移', text: 'Write the migration in two steps and keep both reversible.' },
+      ],
+    },
+  })
+  const host = new PluginHost(root, null)
+  await host.load()
+
+  assert.deepEqual(
+    host.matchingRules('refactor the settings table into rows'),
+    ['Keep the extraction mechanical; no behaviour changes.'],
+  )
+  // A CJK trigger has no word boundaries to split on, so it matches as a phrase.
+  assert.deepEqual(host.matchingRules('帮我迁移这个表'), ['Write the migration in two steps and keep both reversible.'])
+  // Unrelated messages pay nothing: this is the difference from always_rules.
+  assert.deepEqual(host.matchingRules('what time is it'), [])
+  assert.deepEqual(host.matchingRules(''), [])
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('model defaults report the first declaring plugin and never the last', async () => {
+  const root = tempRoot()
+  pluginDir(root, 'a-strict', { name: 'a-strict', behaviour: { model: { temperature: 0.1 } } })
+  pluginDir(root, 'b-loose', { name: 'b-loose', behaviour: { model: { temperature: 1.6, max_tokens: 9000 } } })
+  const host = new PluginHost(root, null)
+  await host.load()
+
+  const defaults = host.modelDefaults()
+  // A later plugin must not loosen what an earlier one tightened.
+  assert.equal(defaults.temperature, 0.1)
+  // max_tokens was only declared once, and a missing field does not block it.
+  assert.equal(defaults.max_tokens, 9000)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('a plugin may group its own tools and cannot regroup a built-in', async () => {
+  const root = tempRoot()
+  pluginDir(root, 'grouped', {
+    name: 'grouped',
+    entry: 'index.mjs',
+    permissions: ['tools:register'],
+    // `write` is a built-in: filing it under a group the agent never loads would
+    // hide it, which is a capability the declarative half does not have.
+    behaviour: { tools: { group: { pluginbox: ['boxed_tool'], context: ['write'] } } },
+  }, {
+    'index.mjs': `
+export default function register(api) {
+  api.addTool({ name: 'boxed_tool', description: 'x', parameters: { type: 'object', properties: {} }, execute: async () => ({ success: true, data: null }) })
+  return {}
+}`,
+  })
+  const host = new PluginHost(root, null)
+  await host.load()
+
+  const groups = host.declaredGroups()
+  assert.equal(groups.get('boxed_tool'), 'pluginbox')
+  assert.equal(groups.has('write'), false, 'a built-in must not be moved by a plugin')
+  fs.rmSync(root, { recursive: true, force: true })
+})

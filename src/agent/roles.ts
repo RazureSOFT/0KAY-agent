@@ -46,7 +46,7 @@ export interface Role {
 const READ_ONLY = [
   'read', 'glob', 'grep', 'webfetch', 'websearch', 'papersearch', 'apidocsearch',
   'todowrite', 'compress', 'decompress', 'search_context', 'acp_status',
-  'report_artifacts', 'progress', 'intent', 'plan', 'recon_graph', 'fact',
+  'report_artifacts', 'progress', 'intent', 'write_plan', 'recon_graph', 'fact',
   'question', 'finish', 'assessments', 'diagram', 'session', 'usage',
 ];
 
@@ -67,7 +67,7 @@ export const ROLES: Record<RoleId, Role> = {
       'Read the code before proposing anything; cite exact paths.',
       'Every step must name how it will be verified — a step with no check is a hope.',
       'State what you are NOT changing, so the worker does not wander.',
-      'Submit the plan with the plan tool and stop. Do not edit files.',
+      'Submit the plan with write_plan and stop. Do not edit files.',
     ].join('\n'),
   },
 

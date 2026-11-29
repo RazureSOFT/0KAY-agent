@@ -22,7 +22,7 @@ test('a planner may not write', () => {
 test('a planner may read and submit the plan', () => {
   assert.equal(roleAllowsTool(ROLES.planner, 'read'), true);
   assert.equal(roleAllowsTool(ROLES.planner, 'grep'), true);
-  assert.equal(roleAllowsTool(ROLES.planner, 'plan'), true);
+  assert.equal(roleAllowsTool(ROLES.planner, 'write_plan'), true);
 });
 
 test('a tester may not edit source — a fix by the tester is unverified', () => {

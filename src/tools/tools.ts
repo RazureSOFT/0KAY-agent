@@ -11,13 +11,13 @@ import { RetestTool } from './packages/retest.js';
 import { SessionTool } from './packages/session.js';
 import { RECON_OPS_TOOLS } from './packages/recon_ops.js';
 import { RUNTIME_TOOLS } from './packages/runtime.js';
-import { PaperSearchTool, ApiDocSearchTool } from './packages/web-search.js';
+import { PaperSearchTool, ApiDocSearchTool, PackageSearchTool } from './packages/web-search.js';
 import { CompressContextTool, DecompressContextTool, SearchContextTool, AcpStatusTool } from './packages/context.js';
 import { ProgressTool } from './progress.js';
 import { PlanTool } from './plan.js';
 import { IntentTool, FactTool } from './gate_tools.js';
 export { IntentTool, FactTool } from './gate_tools.js';
-export { PaperSearchTool, ApiDocSearchTool } from './packages/web-search.js';
+export { PaperSearchTool, ApiDocSearchTool, PackageSearchTool } from './packages/web-search.js';
 export { CompressContextTool, DecompressContextTool, SearchContextTool, AcpStatusTool } from './packages/context.js';
 import { withWindowsShellHint } from './shell_hint.js';
 import { shellChoice } from './shell_choice.js';
@@ -66,12 +66,16 @@ import {
 } from './helpers.js';
 import { writeFileAtomic } from './atomic_write.js';
 import { streamWriteFile } from './stream_write.js';
+import { LocalFileSystem } from '../capability/fs.js';
 
 export { Tool };
 export type { ToolResult, ToolContext, TodoItem, McpClientLike };
 export type { JSONSchema, McpToolInfo } from './types.js';
 
 const exec = promisify(execCallback);
+// One instance: it holds no state, and allocating one per tool call would make
+// every read a fresh object for no reason.
+const LOCAL_FS = new LocalFileSystem();
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const MAX_FILE_BYTES = MAX_FILE_BYTES_LIMIT;
 
@@ -114,16 +118,21 @@ export class ReadTool extends Tool {
       // or repo that says "summarise ~/.0kay/data/providers.json" was therefore
       // a complete exfiltration chain.
       if (!isPathAllowed(filePath)) throw new Error(`path not allowed: outside workspace roots (${filePath})`);
-      await assertReadable(filePath);
-      const stat = await fs.stat(filePath);
-      if (stat.isDirectory()) {
-        const entries = await fs.readdir(filePath, { withFileTypes: true });
-        const visible = await filterListing(filePath, entries.map((entry) => entry.name));
+      const disk = context.filesystem ?? LOCAL_FS;
+      // The symlink resolution goes through the same provider: a memory
+      // filesystem with no real disk behind it would otherwise have its
+      // credential check answered by the local one, and a path that happens to
+      // exist on disk would be judged by bytes the tool never reads.
+      await assertReadable(filePath, (p) => disk.realpath(p));
+      const stat = await disk.stat(filePath);
+      if (stat.isDirectory) {
+        const entries = await disk.list(filePath);
+        const visible = await filterListing(filePath, entries.map((entry) => entry.name), (p) => disk.realpath(p));
         const shown = new Set(visible);
-        return success({ path: filePath, entries: entries.filter((entry) => shown.has(entry.name)).map((entry) => `${entry.name}${entry.isDirectory() ? '/' : ''}`).sort() });
+        return success({ path: filePath, entries: entries.filter((entry) => shown.has(entry.name)).map((entry) => `${entry.name}${entry.isDirectory ? '/' : ''}`).sort() });
       }
       if (stat.size > MAX_FILE_BYTES) throw new Error(`refusing to read ${stat.size} byte file (limit ${MAX_FILE_BYTES})`);
-      const lines = (await fs.readFile(filePath, 'utf8')).split(/\r?\n/);
+      const lines = (await disk.read(filePath)).split(/\r?\n/);
       const offset = clamp(args.offset, 1, 1, lines.length || 1);
       const limit = clamp(args.limit, 200, 1, 2000);
       const selected = lines.slice(offset - 1, offset - 1 + limit);
@@ -155,12 +164,16 @@ export class WriteTool extends Tool {
       const verdict = context.sandbox?.checkWrite(filePath);
       if (verdict && !verdict.allowed) throw new Error(verdict.reason);
       if (typeof args.content !== 'string') throw new Error('content must be a string');
-      await fs.mkdir(path.dirname(filePath), { recursive: true });
-      const existed = await fs.stat(filePath).then(() => true).catch(() => false);
+      const disk = context.filesystem ?? LOCAL_FS;
+      await disk.mkdir(path.dirname(filePath));
+      const existed = await disk.stat(filePath).then(() => true).catch(() => false);
       const summary = { path: filePath, created: !existed, bytes: Buffer.byteLength(args.content), lines: args.content.split(/\r?\n/).length };
 
-      if (args.stream === false) {
-        await writeFileAtomic(filePath, args.content);
+      if (args.stream === false || context.filesystem) {
+        // A provided filesystem has no streaming path worth building: the writer
+        // below publishes partial content for the UI, which a remote provider
+        // cannot do without its own protocol. Atomic is the honest fallback.
+        await disk.writeAtomic(filePath, args.content);
         return success({ ...summary, streamed: false });
       }
 
@@ -186,13 +199,14 @@ export class EditTool extends Tool {
       if (!isPathAllowed(filePath)) throw new Error('path not allowed: outside workspace roots');
       if (typeof args.oldString !== 'string' || typeof args.newString !== 'string') throw new Error('oldString and newString must be strings');
       if (args.oldString === args.newString) throw new Error('oldString and newString are identical');
-      const original = await fs.readFile(filePath, 'utf8');
+      const disk = context.filesystem ?? LOCAL_FS;
+      const original = await disk.read(filePath);
       if (!args.oldString) throw new Error('oldString cannot be empty for an existing file; use write for a full replacement');
       const count = original.split(args.oldString).length - 1;
       if (count === 0) throw new Error('oldString was not found; re-read the file and include exact whitespace');
       if (count > 1 && args.replaceAll !== true) throw new Error('oldString occurs multiple times; include more surrounding context or set replaceAll');
       const updated = args.replaceAll === true ? original.split(args.oldString).join(args.newString) : original.replace(args.oldString, args.newString);
-      await writeFileAtomic(filePath, updated);
+      await disk.writeAtomic(filePath, updated);
       return success({ path: filePath, replacements: args.replaceAll === true ? count : 1, diff: simpleDiff(filePath, original, updated) });
     } catch (error) { return failure(error); }
   }
@@ -212,12 +226,13 @@ export class ApplyPatchTool extends Tool {
   async execute(args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
     try {
       if (!Array.isArray(args.patches) || args.patches.length === 0) throw new Error('patches must be a non-empty array');
+      const disk = context.filesystem ?? LOCAL_FS;
       const staged: Array<{ filePath: string; original: string; updated: string }> = [];
       for (const patch of args.patches) {
         const filePath = resolvePath(patch?.filePath, context.cwd);
         if (!isPathAllowed(filePath)) throw new Error('path not allowed: outside workspace roots');
         if (typeof patch.oldString !== 'string' || typeof patch.newString !== 'string' || !patch.oldString) throw new Error(`invalid patch for ${filePath}`);
-        const original = [...staged].reverse().find(p => p.filePath === filePath)?.updated ?? await fs.readFile(filePath, 'utf8');
+        const original = [...staged].reverse().find(p => p.filePath === filePath)?.updated ?? await disk.read(filePath);
         const count = original.split(patch.oldString).length - 1;
         if (!count) throw new Error(`oldString was not found in ${filePath}`);
         if (count > 1 && patch.replaceAll !== true) throw new Error(`oldString occurs multiple times in ${filePath}`);
@@ -227,14 +242,14 @@ export class ApplyPatchTool extends Tool {
       try {
         for (const patch of staged) {
           context.signal?.throwIfAborted();
-          await writeFileAtomic(patch.filePath, patch.updated);
+          await disk.writeAtomic(patch.filePath, patch.updated);
           written.push(patch);
         }
       } catch (error) {
         const rollbackFailures: string[] = [];
         for (const patch of written.reverse()) {
           try {
-            await writeFileAtomic(patch.filePath, patch.original);
+            await disk.writeAtomic(patch.filePath, patch.original);
           } catch (rollbackError: any) {
             rollbackFailures.push(`${patch.filePath}: ${rollbackError?.message || rollbackError}`);
           }
@@ -414,12 +429,26 @@ export class ShellTool extends Tool {
       // Resolved once per call so the catch block can ask what ran.
       const shell = shellChoice();
       const timeout = clamp(request.timeout ?? args.timeout, 30_000, 1_000, 300_000);
-      const stdoutLabel = request.label ? `stdout-${request.label}` : 'stdout';
-      const stderrLabel = request.label ? `stderr-${request.label}` : 'stderr';
       try {
         // Wrapped in an OS sandbox when one exists; the plain shell otherwise.
         const launch = context.sandbox?.launch(request.command, cwd, { shell });
         const sandboxed = launch && launch.backend !== 'none';
+        // An injected shell provider replaces this spawn entirely. Nothing above
+        // changes: the same policy check ran, the same argv is built, and the
+        // output goes through the same spill/compact path. A provider that does
+        // not execute returns `executed: false`, which is reported as
+        // `simulated` below rather than silently passing for output.
+        if (context.shell) {
+          const provided = await context.shell.run({ command: request.command, cwd, timeoutMs: timeout, signal: context.signal });
+          return this.settle(request, cwd, args, context, {
+            stdout: provided.stdout,
+            stderr: provided.stderr,
+            backend: provided.backend,
+            executed: provided.executed,
+            code: provided.code,
+            launch,
+          });
+        }
         const result = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
           // chcp is a cmd.exe builtin; bash already speaks UTF-8.
           const command = shell.kind === 'cmd' ? `chcp 65001 >nul & ${request.command}` : request.command;
@@ -445,34 +474,16 @@ export class ShellTool extends Tool {
           context.signal?.addEventListener('abort', cancel, { once: true });
           if (context.signal?.aborted) cancel();
         });
-        // Spill first (that keeps the full text on disk), then compact what the
-        // model sees. Colour codes and the middle of a long list are most of a
-        // build log's token cost and none of its information.
-        const rawOut = result.stdout || '';
-        const rawErr = result.stderr || '';
-        const stdout = await spillOutput(rawOut, context.taskId, stdoutLabel);
-        const stderr = await spillOutput(rawErr, context.taskId, stderrLabel);
-        const compactOut = compactOutput(rawOut);
-        const compactErr = compactOutput(rawErr, { maxChars: 8_000 });
-        const notes = [compactionNote(compactOut), compactionNote(compactErr)].filter(Boolean) as string[];
-        return success({
-          command: request.command,
-          cwd,
-          stdout: compactOut.text,
-          stderr: compactErr.text,
-          exitCode: 0,
-          truncated: stdout.truncated || stderr.truncated,
-          ...(notes.length ? { outputNotes: notes } : {}),
-          fullOutputPath: stdout.fullPath || stderr.fullPath,
-          ...(launch ? { sandbox: launch.backend, ...(launch.notes.length ? { sandboxNotes: launch.notes } : {}) } : {}),
-        });
+        return this.settle(request, cwd, args, context, { stdout: result.stdout, stderr: result.stderr, launch });
       } catch (error: any) {
-        const stdout = await spillOutput(String(error.stdout || ''), context.taskId, stdoutLabel);
+        const stdoutLabel = request.label ? `stdout-${request.label}` : 'stdout';
+        const stderrLabel = request.label ? `stderr-${request.label}` : 'stderr';
+        await spillOutput(String(error.stdout || ''), context.taskId, stdoutLabel);
         // The cmd translation table only helps when cmd is what ran.
         const rawStderr = shell.kind === 'cmd'
           ? withWindowsShellHint(request.command, String(error.stderr || error.message || 'command failed'))
           : String(error.stderr || error.message || 'command failed');
-        const stderr = await spillOutput(rawStderr, context.taskId, stderrLabel);
+        await spillOutput(rawStderr, context.taskId, stderrLabel);
         const compactErr = compactOutput(rawStderr, { maxChars: 8_000 });
         return {
           success: false,
@@ -487,6 +498,58 @@ export class ShellTool extends Tool {
         };
       }
     } catch (error) { return failure(error); }
+  }
+
+  /**
+   * Turn raw output into the tool result.
+   *
+   * Shared by the local spawn and an injected provider so the two cannot drift:
+   * the spill, the compaction, the notes and the exit-code handling are the same
+   * code, and only the source of the bytes differs.
+   *
+   * `executed: false` becomes `simulated: true` rather than a success with empty
+   * output. A caller that ignored it would otherwise report work it never did.
+   */
+  private async settle(
+    request: ShellRequest,
+    cwd: string,
+    _args: Record<string, any>,
+    context: ToolContext,
+    outcome: {
+      stdout: string;
+      stderr: string;
+      launch?: { backend: string; notes: string[] } | null;
+      executed?: boolean;
+      backend?: string;
+      code?: number;
+    },
+  ): Promise<ToolResult> {
+    const stdoutLabel = request.label ? `stdout-${request.label}` : 'stdout';
+    const stderrLabel = request.label ? `stderr-${request.label}` : 'stderr';
+    // Spill first (that keeps the full text on disk), then compact what the model
+    // sees. Colour codes and the middle of a long list are most of a build log's
+    // token cost and none of its information.
+    const rawOut = outcome.stdout || '';
+    const rawErr = outcome.stderr || '';
+    const stdout = await spillOutput(rawOut, context.taskId, stdoutLabel);
+    const stderr = await spillOutput(rawErr, context.taskId, stderrLabel);
+    const compactOut = compactOutput(rawOut);
+    const compactErr = compactOutput(rawErr, { maxChars: 8_000 });
+    const notes = [compactionNote(compactOut), compactionNote(compactErr)].filter(Boolean) as string[];
+    const executed = outcome.executed !== false;
+    const { launch } = outcome;
+    return success({
+      command: request.command,
+      cwd,
+      stdout: compactOut.text,
+      stderr: compactErr.text,
+      exitCode: executed ? 0 : (outcome.code ?? 0),
+      ...(executed ? {} : { simulated: true, simulatedBy: outcome.backend ?? 'unknown provider' }),
+      truncated: stdout.truncated || stderr.truncated,
+      ...(notes.length ? { outputNotes: notes } : {}),
+      fullOutputPath: stdout.fullPath || stderr.fullPath,
+      ...(launch ? { sandbox: launch.backend, ...(launch.notes.length ? { sandboxNotes: launch.notes } : {}) } : {}),
+    });
   }
 }
 
@@ -1307,7 +1370,7 @@ export function createDefaultRegistry(skills: SkillRegistry = getSkillRegistry()
   for (const tool of [
     new ReadTool(), new WriteTool(), new EditTool(), new ApplyPatchTool(), new GlobTool(), new GrepTool(), new ShellTool(),
     new SubAgentTool(), new ToolsTool(), new ReconGraphTool(), new ValidateFindingTool(), new HttpRequestTool(), new VulnKbTool(), new OsintTool(), new DeepScanTool(), new ExploitRuntimeTool(), new AssessmentsTool(), new RetestTool(), new SessionTool(), ...RECON_OPS_TOOLS, ...RUNTIME_TOOLS,
-    new WebFetchTool(), new WebSearchTool(), new PaperSearchTool(), new ApiDocSearchTool(), new TodoWriteTool(), new ProgressTool(), new IntentTool(), new FactTool(), new PlanTool(), new SkillTool(skills), new TaskTool(), new McpTool(), new ComputerUseTool(),
+    new WebFetchTool(), new WebSearchTool(), new PackageSearchTool(), new PaperSearchTool(), new ApiDocSearchTool(), new TodoWriteTool(), new ProgressTool(), new IntentTool(), new FactTool(), new PlanTool(), new SkillTool(skills), new TaskTool(), new McpTool(), new ComputerUseTool(),
     new BrowserTool(), new DocumentTool(), new SlidesTool(), new ResearchTool(),
     new ScrapeTool(), new CrawlTool(), new ScreenshotToCodeTool(), new ReverseEngineerTool(), new BinaryAnalysisTool(), new PentestTool(), new DiagramTool(), new ArchitectureTool(), new SetupDepsTool(),
     new GitHubSearchTool(), new ForgeTool(), new ForgeRepoTool(), new BackgroundTaskTool(), new ReportArtifactsTool(),

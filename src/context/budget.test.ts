@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inferContextWindow, compactPolicy, decideCompactTier, cacheProfileFor, DEFAULT_CONTEXT_WINDOW } from './window.js'
+import { inferContextWindow, compactPolicy, decideCompactTier, cacheProfileFor, planCompactionChunks, DEFAULT_CONTEXT_WINDOW } from './window.js'
 import { allocateBudget, overBudget } from './budget.js'
 
 // The window has to come from somewhere before the loop can decide anything.
@@ -24,9 +24,19 @@ test('an explicit size suffix beats the family table', () => {
 })
 
 test('known families get their real window', () => {
-  assert.equal(inferContextWindow('deepseek-v4-flash').tokens, 128000)
-  assert.equal(inferContextWindow('claude-sonnet-4').tokens, 200000)
-  assert.equal(inferContextWindow('gemini-2.5-pro').tokens, 1_000_000)
+  // These are the vendors' published windows for the current generation, checked against their
+  // docs. The old expectations here (128k for DeepSeek, 200k for Claude) were the values this
+  // table used to claim, and the table was a generation stale.
+  assert.equal(inferContextWindow('deepseek-v4-flash').tokens, 1_048_576)
+  assert.equal(inferContextWindow('claude-sonnet-4').tokens, 1_000_000)
+  assert.equal(inferContextWindow('gemini-2.5-pro').tokens, 1_048_576)
+  assert.equal(inferContextWindow('kimi-k3').tokens, 1_000_000)
+  assert.equal(inferContextWindow('qwen3.8-max').tokens, 1_000_000)
+  assert.equal(inferContextWindow('glm-5.3').tokens, 1_048_576)
+  // The older generation keeps its smaller window: this is a family table, not a global raise.
+  assert.equal(inferContextWindow('gpt-4o').tokens, 128_000)
+  // An explicit suffix still wins over the family.
+  assert.equal(inferContextWindow('glm-5.3-32k').tokens, 32_768)
 })
 
 test('an unknown model falls back instead of reporting zero', () => {
@@ -83,4 +93,36 @@ test('overBudget reports the trimming order', () => {
     used: 0,
   })
   assert.deepEqual(order, ['toolResults', 'history'])
+})
+
+test('compaction splits a large fold into requests that fit', () => {
+  // The fold used to be one request over the whole history. At a 1M window the trigger sits near
+  // 900k tokens, and a single request carrying that transcript exceeds the model input limit —
+  // so compaction failed exactly when it was needed.
+  const budget = 60_000
+  const sizes = [800, 2500, 400, 15000, 900, 32000, 1200, 700, 25000]
+  const chunks = planCompactionChunks(sizes, budget)
+  assert.ok(chunks.length > 1, 'a history larger than the budget must be split')
+  for (const chunk of chunks) {
+    const total = chunk.reduce((sum, index) => sum + Math.min(sizes[index], budget), 0)
+    assert.ok(total <= budget, `chunk of ${total} tokens exceeds the ${budget} budget`)
+  }
+  // Every message is folded exactly once, in order.
+  assert.deepEqual(chunks.flat(), [...sizes.keys()])
+})
+
+test('one message larger than the budget gets its own chunk', () => {
+  // A single tool result can exceed the budget on its own; it must not be dropped, and it must
+  // not be merged with anything else.
+  const budget = 60_000
+  const chunks = planCompactionChunks([100, 500_000, 100], budget)
+  const huge = chunks.find((chunk) => chunk.includes(1))
+  assert.ok(huge, 'the oversized message must appear')
+  assert.equal(huge!.length, 1, 'it must be alone in its chunk')
+  assert.deepEqual(chunks.flat(), [0, 1, 2])
+})
+
+test('a small history stays in one request', () => {
+  const chunks = planCompactionChunks([1000, 2000, 3000], 60_000)
+  assert.equal(chunks.length, 1)
 })
