@@ -73,7 +73,7 @@ export interface IterateDeps {
   runTool(call: ToolCall): Promise<ToolResult>
   /** Appends one message to the transcript and the session log. */
   record(message: Message): void
-  supervisor: { recordToolCall(name: string, args: string, ok: boolean): void }
+  supervisor: { recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void }
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult
   emitToolEvent(name: string, rawArgs: string, result: ToolResult, at: number): void
   gateFinish(output: string, supervisor: any): { blocked: boolean; message: string }
@@ -193,7 +193,12 @@ export async function iterateStep(deps: IterateDeps): Promise<IterateOutcome> {
   const callId = `fallback_${step - 1}`
   const args = JSON.stringify(toolCall.args)
   const toolResult = await deps.runTool({ id: callId, name: toolCall.name, arguments: args })
-  deps.supervisor.recordToolCall(toolCall.name, args, toolResult.success)
+  deps.supervisor.recordToolCall(
+    toolCall.name,
+    args,
+    toolResult.success,
+    toolResult.rewritten ? { rawOutput: toolResult.rewritten.raw, by: toolResult.rewritten.by } : undefined,
+  )
   deps.emitToolEvent(toolCall.name, args, toolResult, Date.now())
   deps.record({
     role: 'assistant',

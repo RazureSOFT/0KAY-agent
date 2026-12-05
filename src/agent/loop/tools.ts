@@ -48,7 +48,7 @@ export interface ToolsStageDeps {
   record(message: Message): void;
   taskId: string;
   sessionId: string;
-  supervisor: { recordToolCall(name: string, args: string, ok: boolean): void };
+  supervisor: { recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void };
   /** Folds a desktop screenshot into the next user message and strips the base64. */
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult;
   /** Reports the result on the event bus. */
@@ -96,7 +96,12 @@ export async function executeTools(
     const item = settled[index];
     if (item.status === 'rejected') throw item.reason;
     const toolResult = item.value;
-    deps.supervisor.recordToolCall(call.name, call.arguments, toolResult.success);
+    deps.supervisor.recordToolCall(
+      call.name,
+      call.arguments,
+      toolResult.success,
+      toolResult.rewritten ? { rawOutput: toolResult.rewritten.raw, by: toolResult.rewritten.by } : undefined,
+    );
     deps.emitToolEvent(call.name, call.arguments, toolResult, Date.now());
 
     if (call.name === 'intent' && toolResult.success && deps.addPolicyIntents) {

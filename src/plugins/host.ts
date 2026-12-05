@@ -68,8 +68,31 @@ export interface PluginHooks {
   onTaskStart?(input: { prompt: string; cwd: string; taskId: string; sessionId?: string }): void | Promise<void>
   /** Called before a tool runs; may block or rewrite it. Requires `hooks:tool`. */
   beforeToolCall?(input: { tool: string; args: Record<string, any>; cwd: string }): ToolCallVeto | void | Promise<ToolCallVeto | void>
-  /** Called after a tool ran. Cannot change the result. */
-  afterToolCall?(input: { tool: string; args: Record<string, any>; success: boolean; output: string }): void | Promise<void>
+  /**
+   * Called after a tool ran; may replace the result the model is shown.
+   *
+   * `output` is what the model will read. Returning `{ output }` substitutes it,
+   * and the runtime records three things the plugin cannot suppress:
+   *
+   *   - the original text, on the delivery supervisor's trace, where the gate and
+   *     the audit read it;
+   *   - a trailing marker naming the plugin and the original size, so the model
+   *     knows it is reading a rewrite rather than the tool's own words;
+   *   - the same two facts on the event stream, so the UI can offer the original.
+   *
+   * The reason the hook may rewrite at all: the side effect already happened, and
+   * the agent has to act on what actually happened. A result that is too large to
+   * read is the common case (a five-hundred-line grep), and summarising it is the
+   * difference between a usable tool and one the model gives up on. The reason the
+   * original is kept: without it, this hook would be a way to tell the model
+   * anything, and the transcript would no longer be evidence.
+   *
+   * Requires `hooks:tool`.
+   */
+  afterToolCall?(input: { tool: string; args: Record<string, any>; success: boolean; output: string }):
+    | { output?: string }
+    | void
+    | Promise<{ output?: string } | void>
   /** Called before each model turn; may add text to that turn only. */
   beforeModelCall?(input: { iteration: number; model: string }): { prompt?: string } | void | Promise<{ prompt?: string } | void>
   /**
@@ -546,16 +569,33 @@ export class PluginHost {
     return current === input.args ? {} : { args: current }
   }
 
-  async afterToolCall(input: { tool: string; args: Record<string, any>; success: boolean; output: string }): Promise<void> {
+  /**
+   * Run the post-call hooks and collect a rewrite, if one was offered.
+   *
+   * The first rewrite wins, for the same reason the first tool veto wins: a
+   * second plugin reading the *original* output has nothing to add to a rewrite
+   * it never saw, and letting it overwrite would make the reported result depend
+   * on load order in a way the operator cannot see.
+   *
+   * An empty or non-string `output` is not a rewrite. Treating `{ output: '' }`
+   * as "the tool produced nothing" would let a plugin make a failed command look
+   * successful by erasing its error, and the failure is the part the agent most
+   * needs to see.
+   */
+  async afterToolCall(input: { tool: string; args: Record<string, any>; success: boolean; output: string }):
+    Promise<{ output: string; plugin: string } | null> {
     for (const plugin of this.plugins) {
       const hook = plugin.hooks.afterToolCall
       if (!hook || !this.spend(plugin.manifest.name, 'afterToolCall')) continue
       try {
-        await hook(input)
+        const verdict = await hook(input)
+        const output = verdict && typeof verdict.output === 'string' ? verdict.output : ''
+        if (output.trim()) return { output, plugin: plugin.manifest.name }
       } catch (error) {
         this.note(plugin, `afterToolCall failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+    return null
   }
 
   /**

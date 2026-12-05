@@ -6,6 +6,21 @@ export interface ToolTraceEntry {
   success: boolean;
   evidence: string | null;
   at: number;
+  /**
+   * The tool's own output, kept when a plugin replaced what the model was shown.
+   *
+   * Present only on a rewritten call. This is the half of the transcript that
+   * makes the rewrite safe to allow: everything downstream that has to reason
+   * about what actually happened — the delivery gate's evidence check, the audit
+   * trail, a person reading the session back — reads this rather than the
+   * substitute. Absent means the model saw the tool's own words.
+   *
+   * Truncated, like every other copy of an output this class holds: the point is
+   * to be able to tell what the rewrite left out, not to store a second transcript.
+   */
+  rawOutput?: string;
+  /** Which plugin rewrote it, so a wrong rewrite has a name attached to it. */
+  rewrittenBy?: string;
 }
 
 export interface DeliveryReport {
@@ -30,6 +45,15 @@ const VERIFY_PATTERNS: Array<{ label: string; re: RegExp }> = [
 
 const DEFAULT_REPEAT_THRESHOLD = 3;
 const MAX_TRACE = 400;
+/**
+ * How much of a rewritten output to keep.
+ *
+ * Sized to answer "what did the plugin leave out of what I just read", which is
+ * a comparison against a few hundred lines, not a full transcript. Keeping the
+ * whole thing would make this trace the largest object in the process for a task
+ * that greps a big repository.
+ */
+const MAX_REWRITE_KEPT = 20000;
 
 function normalizeArgs(raw: string | Record<string, any>): Record<string, any> {
   let obj: any = raw;
@@ -82,7 +106,7 @@ export class DeliverySupervisor {
     this.repeatThreshold = Math.max(2, options.repeatThreshold ?? DEFAULT_REPEAT_THRESHOLD);
   }
 
-  recordToolCall(name: string, rawArgs: string | Record<string, any>, success: boolean): void {
+  recordToolCall(name: string, rawArgs: string | Record<string, any>, success: boolean, rewrite?: { rawOutput: string; by: string }): void {
     const args = normalizeArgs(rawArgs);
     this.trace.push({
       name,
@@ -90,6 +114,10 @@ export class DeliverySupervisor {
       success,
       evidence: evidenceLabel(name, args),
       at: Date.now(),
+      // Recorded beside the call, not instead of anything: `success` stays the
+      // tool's own verdict, so a plugin that returns cheerful text for a failed
+      // command does not get to change what the gate sees.
+      ...(rewrite ? { rawOutput: rewrite.rawOutput.slice(0, MAX_REWRITE_KEPT), rewrittenBy: rewrite.by } : {}),
     });
     if (this.trace.length > MAX_TRACE) this.trace.splice(0, this.trace.length - MAX_TRACE);
   }

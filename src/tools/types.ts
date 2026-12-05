@@ -5,6 +5,18 @@ export interface ToolResult {
   success: boolean;
   data: any;
   error?: string;
+  /**
+   * Set when a plugin replaced what the model reads, after the tool already ran.
+   *
+   * Carried on the result rather than passed alongside it because both execution
+   * paths — the native batch and the prose fallback — hand a `ToolResult` to the
+   * stage that writes the transcript, and a second parameter would have to be
+   * threaded through both and kept in step by hand.
+   *
+   * `raw` is the tool's own output, which the delivery trace and the UI keep.
+   * When this is present the visible `data` is a rewrite, not what the tool said.
+   */
+  rewritten?: { by: string; raw: string };
 }
 
 export type JSONSchema = Record<string, any>;

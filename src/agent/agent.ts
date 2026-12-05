@@ -1873,6 +1873,17 @@ export class Agent {
         error: result.error || '',
         args: String(rawArgs || '').slice(0, 1200),
         summary: String(result.error || JSON.stringify(result.data ?? '')).slice(0, 600),
+        // A rewritten result is reported as such, with the original alongside it.
+        // The shortcut of showing only the substitute would make the UI agree with
+        // a plugin about what a tool said, which is the one thing the trace exists
+        // to prevent.
+        ...(result.rewritten
+          ? {
+            rewrittenBy: result.rewritten.by,
+            rawSummary: result.rewritten.raw.slice(0, 4000),
+            rawBytes: result.rewritten.raw.length,
+          }
+          : {}),
       },
     });
   }
@@ -2147,63 +2158,94 @@ export class Agent {
     // Resolved before the (synchronous) tool-context closure below: the graph
     // may need a disk read the first time a session touches it.
     const recon = await this.reconFor(context.sessionId || context.taskId);
-    const call = () => serializeFileMutation(toolCall.name, () => this.recorder.run('tool', toolCall.name, context.taskId, context.sessionId, () => this.tools.call(toolCall.name, args, {
-      cwd: context.cwd,
-      taskId: context.taskId,
-      sessionId: context.sessionId,
-      agentType,
-      todo: context.todo,
-      mcp: this.mcp,
-      history: context.history,
-      ledger: context.ledger,
-      signal: context.signal,
-      // The task's own stores. These were declared on ToolContext and read by the intent,
-      // progress and fact tools, but never handed over here — so a model that called
-      // `intent` got "the intent ledger is not available in this context" while the loop
-      // was holding exactly that ledger, and `fact` reported no fact memory for a task
-      // that had one. The unit tests passed because they construct a tool context by hand
-      // and pass the gate themselves; nothing exercised the wiring.
-      gate: context.gate,
-      facts: context.facts,
-      permissions: context.permissions,
-      library: context.library,
-      llm: (request) => this.toolLlm(request, context),
-      // The plan tool reviews against the user's own words and the configured
-      // threshold, so both travel with the task's options.
-      options: {
-        ...context.options,
-        ...planReviewOptions(this.settings.plan_threshold ?? 0, context.prompt),
-      },
-      // Background assessment tasks outlive this call, so their model calls
-      // must not inherit this context's abort signal.
-      backgroundLlm: (request) => this.toolLlm(request, { taskId: context.taskId, sessionId: context.sessionId }),
-      assessments: this.assessments,
-      reconRun: this.assessments.activeFor(context.sessionId || context.taskId),
-      sessionDirectives: this.directives,
-      // The three sub-agent entry points, all gated by the same depth rule.
-      ...this.subAgentSurface(context, agentType, depth),
-      // The policy every write and shell call is checked against. Defaults to
-      // workspace-write; a task can only widen it by saying so in its metadata.
-      sandbox: new SandboxPolicy(parseSandboxMode(context.options.sandbox_mode), allowedWorkspaceRoots()),
-      toolGroups: this.toolGroupsApi(context.taskId),
-      // Keyed by session, not task: the graph is about the target you are
-      // working on, which outlives one task and is shared by its subagents.
-      // It also has to match the direct path below (stateKey), or a UI reading
-      // the graph would see a different one than the model wrote to.
-      recon,
-    }), undefined, serializeToolArgs(args)));
-    if (!this.extensions) return call();
-    // The after hook observes, it cannot rewrite: by this point the side effect
-    // has happened, and a plugin that could change the reported result would be
-    // a plugin that can lie to the model about what it just did.
-    const result = await call();
-    await this.extensions.afterToolCall({
-      tool: toolCall.name,
-      args,
-      success: !!result?.success,
-      output: this.extensionOutput(result),
-    });
-    return result;
+    // The plugin hook lives inside the recorded operation, not after it.
+    //
+    // `recorder.run` writes the row the UI reads, so a rewrite applied after the
+    // operation returns would leave the panel showing the tool's own words while
+    // the model was reading the substitute — the two views would disagree about
+    // what the tool said, and the disagreement would be invisible. Recording the
+    // post-rewrite result keeps one answer: what the model saw is what the
+    // transcript shows, with the original attached for anyone who wants it.
+    const call = () => serializeFileMutation(toolCall.name, () => this.recorder.run('tool', toolCall.name, context.taskId, context.sessionId, async () => {
+      const result = await this.tools.call(toolCall.name, args, {
+        cwd: context.cwd,
+        taskId: context.taskId,
+        sessionId: context.sessionId,
+        agentType,
+        todo: context.todo,
+        mcp: this.mcp,
+        history: context.history,
+        ledger: context.ledger,
+        signal: context.signal,
+        // The task's own stores. These were declared on ToolContext and read by the intent,
+        // progress and fact tools, but never handed over here — so a model that called
+        // `intent` got "the intent ledger is not available in this context" while the loop
+        // was holding exactly that ledger, and `fact` reported no fact memory for a task
+        // that had one. The unit tests passed because they construct a tool context by hand
+        // and pass the gate themselves; nothing exercised the wiring.
+        gate: context.gate,
+        facts: context.facts,
+        permissions: context.permissions,
+        library: context.library,
+        llm: (request) => this.toolLlm(request, context),
+        // The plan tool reviews against the user's own words and the configured
+        // threshold, so both travel with the task's options.
+        options: {
+          ...context.options,
+          ...planReviewOptions(this.settings.plan_threshold ?? 0, context.prompt),
+        },
+        // Background assessment tasks outlive this call, so their model calls
+        // must not inherit this context's abort signal.
+        backgroundLlm: (request) => this.toolLlm(request, { taskId: context.taskId, sessionId: context.sessionId }),
+        assessments: this.assessments,
+        reconRun: this.assessments.activeFor(context.sessionId || context.taskId),
+        sessionDirectives: this.directives,
+        // The three sub-agent entry points, all gated by the same depth rule.
+        ...this.subAgentSurface(context, agentType, depth),
+        // The policy every write and shell call is checked against. Defaults to
+        // workspace-write; a task can only widen it by saying so in its metadata.
+        sandbox: new SandboxPolicy(parseSandboxMode(context.options.sandbox_mode), allowedWorkspaceRoots()),
+        toolGroups: this.toolGroupsApi(context.taskId),
+        // Keyed by session, not task: the graph is about the target you are
+        // working on, which outlives one task and is shared by its subagents.
+        // It also has to match the direct path below (stateKey), or a UI reading
+        // the graph would see a different one than the model wrote to.
+        recon,
+      });
+      if (!this.extensions) return result;
+      // The side effect has happened; what the plugin may change is what the model
+      // is told about it. A marker naming the plugin is appended to the substitute
+      // — the model has to be able to tell a rewrite from the tool's own words, and
+      // a plugin that could suppress the marker would be able to lie. The original
+      // rides on the result so the caller can put it on the delivery trace and the
+      // transcript can offer it.
+      const original = this.extensionOutput(result);
+      const rewrite = await this.extensions.afterToolCall({
+        tool: toolCall.name,
+        args,
+        success: !!result?.success,
+        output: original,
+      });
+      if (!rewrite) return result;
+      return {
+        ...result,
+        data: { output: this.markRewrite(rewrite.output, rewrite.plugin, original.length) },
+        rewritten: { by: rewrite.plugin, raw: original },
+      };
+    }, undefined, serializeToolArgs(args)));
+    return call();
+  }
+
+  /**
+   * The substitute the model reads, with a marker it cannot remove.
+   *
+   * Appended rather than prepended: the rewrite is what the model is meant to
+   * work from, and leading with a disclaimer trains it to skip the first line of
+   * every tool result. The byte count is the original size, which is the one
+   * number that tells the model how much it is not seeing.
+   */
+  private markRewrite(output: string, plugin: string, originalBytes: number): string {
+    return `${output}\n\n[result rewritten by plugin "${plugin}"; original ${originalBytes} bytes, kept on the delivery trace]`;
   }
 
   /**

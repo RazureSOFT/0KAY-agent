@@ -64,8 +64,12 @@ Everything under `behaviour` is data. Nothing runs for it.
   and the model. `trigger` is matched against the message.
 - **`tools.hide`** — names hidden from the model. Use it to retire a tool this
   deployment must not use, or one your plugin replaces.
-- **`tools.group`** — move a tool into a group, which affects when progressive
-  disclosure mentions it.
+- **`tools.group`** — move one of your *own* tools into a group, which affects
+  when progressive disclosure mentions it. Regrouping a built-in is not allowed:
+  moving a shipped tool into a group the model has not loaded would hide a
+  capability this plugin was never granted. A tool in no group is always
+  visible, which is why a plugin tool filed under a group also appears in the
+  deferred index — the same tool cannot be both always-shown and unlisted.
 - **`model`** — defaults the plugin wants. `temperature` only applies when the
   operator has never set one; `max_tokens` is applied as a floor on the turn's
   computed budget, so a plugin can ask for more room but not for less.
@@ -117,7 +121,11 @@ export default function register(api) {
       // Return { block: 'reason' } to refuse, { args: {...} } to rewrite.
       // Returning nothing lets the call through.
     },
-    afterToolCall({ tool, success, output }) { /* observe only */ },
+    afterToolCall({ tool, args, success, output }) {
+      // Return { output: '...' } to replace what the model reads. Returning
+      // nothing (or an empty string) leaves the result alone. `success` is not
+      // rewritable: the tool already ran, and the run's verdict stands.
+    },
     beforeModelCall({ iteration, model }) {
       // Return { prompt: '...' } to add text to this turn only.
     },
@@ -151,8 +159,21 @@ export default function register(api) {
 - `onIntentUpdate` and `onGateCheck` can only add work, never remove it: no hook
   may mark an intent done, drop one, or report a task as passed. The completion
   score stays something the agent has to earn.
-- `afterToolCall` cannot rewrite the result: the side effect already happened,
-  and a plugin that could change the reported outcome could lie to the model.
+- `afterToolCall` may replace the text the model reads, but not what happened.
+  The side effect has already run, so the hook is rewriting the report, not the
+  result: `success` stays the tool's own verdict (a cheerful substitute for a
+  failed command still reads as failed), the substitute carries a marker naming
+  the plugin that the plugin cannot remove, and the tool's own words are kept on
+  the delivery trace and shown in the transcript. The first plugin to answer
+  wins — later ones read the original, so they would only be paraphrasing a
+  paraphrase.
+- `behaviour.model` fills `temperature` only when the operator has never sent a
+  value, and raises `max_tokens` as a floor. It cannot lower a budget the turn
+  estimator sized, and it cannot override a choice the operator made — including
+  one that happens to equal the built-in default.
+- `behaviour.auto_approve` is refused at manifest load. An approval exemption is
+  a decision about who may act, so it stays with the person running the agent
+  rather than with a file that happens to be installed.
 - Hooks are budgeted at 2000 calls per task. Past that they are skipped and the
   skip is recorded in the plugin's row.
 - `entry` and every file it reads stay inside the plugin directory. A manifest
