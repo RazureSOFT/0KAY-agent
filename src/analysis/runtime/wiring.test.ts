@@ -258,6 +258,51 @@ test('notifications reach a webhook or a file, and a failure stays visible', asy
   resetRuntime();
 });
 
+test('a traffic archive leaves and comes back through the tool, and a tampered one is refused', async () => {
+  resetRuntime();
+  const context = ctx('traffic');
+  const registry = createDefaultRegistry();
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), '0kay-archive-'));
+  try {
+    const logged = registry.get('traffic_log')!;
+    for (const url of ['https://api.example.com/users', 'https://api.example.com/login', 'https://www.example.com/']) {
+      await logged.execute({ action: 'record', method: 'GET', url, status: 200, responseBody: `body of ${url}` }, context);
+    }
+
+    const exported = await logged.execute({ action: 'export', hosts: ['api.example.com'], dir }, context);
+    assert.equal(exported.data.count, 2, 'exact host match');
+    assert.equal(exported.data.file, path.join(dir, 'traffic.json'));
+
+    const imported = await logged.execute({ action: 'import', dir }, context);
+    assert.equal(imported.data.imported, 0, 'the same store already holds these rows');
+    assert.equal(imported.data.skipped, 2);
+
+    // A restore has to be safe to run twice, and a second run must not double
+    // the ledger.
+    const before = (await logged.execute({ action: 'stats' }, context)).data.total;
+    await logged.execute({ action: 'import', dir }, context);
+    assert.equal((await logged.execute({ action: 'stats' }, context)).data.total, before);
+
+    // The archive is a file on disk; anything can edit it. What gets imported
+    // becomes evidence, so a digest that no longer matches is a refusal.
+    const file = path.join(dir, 'traffic.json');
+    const archive = JSON.parse(await fs.readFile(file, 'utf8'));
+    archive.exchanges[0].responseBody = 'tampered';
+    await fs.writeFile(file, JSON.stringify(archive), 'utf8');
+    const refused = await logged.execute({ action: 'import', dir }, context);
+    assert.equal(refused.success, false);
+    assert.match(String(refused.error), /does not match its digest/);
+
+    // An archive of everything is not a feature; the hosts are the point.
+    const empty = await logged.execute({ action: 'export', hosts: [], dir }, context);
+    assert.equal(empty.success, false);
+    assert.match(String(empty.error), /will not write an archive of everything/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    resetRuntime();
+  }
+});
+
 test('a channel filter is applied by the engine, and a bad one is refused at the door', async () => {
   resetRuntime();
   const context = ctx('notify');

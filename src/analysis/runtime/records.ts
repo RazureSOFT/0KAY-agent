@@ -7,7 +7,7 @@
  * can claim anything, and a hash over a snapshot is only meaningful if the
  * snapshot stops being editable once it is written.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -99,6 +99,17 @@ function hostOf(url: string): string {
 export class TrafficStore {
   private rows: TrafficExchange[] = [];
   private seq = 0;
+  /**
+   * Per-store id salt.
+   *
+   * A bare counter gives every store `tx_1`, and archives are exactly the case
+   * where two stores meet. Without a salt, merging an archive from anywhere
+   * else would collide on every row and "the row already present wins" would
+   * quietly drop most of it — a merge that looks successful and imports
+   * nothing. Six hex characters makes that a curiosity rather than the normal
+   * case.
+   */
+  private readonly salt = randomBytes(3).toString('hex');
   constructor(
     private options: {
       max?: number;
@@ -116,7 +127,7 @@ export class TrafficStore {
     const req = boundedBody(input.requestBody);
     const res = boundedBody(input.responseBody);
     const row: TrafficExchange = {
-      id: `tx_${++this.seq}`,
+      id: `tx_${this.salt}_${++this.seq}`,
       at: (this.options.now || Date.now)(),
       method: String(input.method || 'GET').toUpperCase(),
       url: String(input.url || ''),
@@ -132,10 +143,67 @@ export class TrafficStore {
       tags: Array.isArray(input.tags) ? input.tags.map(String) : [],
     };
     this.rows.push(row);
-    const max = Math.max(1, this.options.max ?? 2000);
-    if (this.rows.length > max) this.rows.splice(0, this.rows.length - max);
+    this.trim();
     this.append(row);
     return row;
+  }
+
+  private trim(): void {
+    const max = Math.max(1, this.options.max ?? 2000);
+    if (this.rows.length > max) this.rows.splice(0, this.rows.length - max);
+  }
+
+  /** Every exchange held right now, oldest first. */
+  all(): TrafficExchange[] {
+    return this.rows.slice();
+  }
+
+  /**
+   * Take rows from an archive.
+   *
+   * Additive and idempotent: an id already in the ledger wins, so importing the
+   * same archive twice changes nothing and a restore interrupted halfway can be
+   * run again. Three things need care and all of them are here rather than in
+   * the importer, because they are the store's own invariants:
+   *
+   *   * **The id counter.** Ids end in a per-store counter. An archive can
+   *     carry a row numbered higher than anything here, and without moving the
+   *     counter the next local record would reuse that number.
+   *
+   *   * **A clash that is not a repeat.** Same id, different exchange, means
+   *     the two stores disagreed about what that id names — only possible with
+   *     an archive written before ids were salted. Dropping it silently would
+   *     turn a failed merge into a successful-looking one, so it is counted and
+   *     reported rather than swallowed.
+   *
+   *   * **The ordering.** `list` returns the tail, which means "newest". An
+   *     import can bring rows older than everything present, so they have to be
+   *     merged by timestamp rather than appended. The sort is stable, so rows
+   *     sharing a timestamp keep the order they arrived in.
+   */
+  adopt(incoming: TrafficExchange[]): { added: number; skipped: number; conflicted: number } {
+    const known = new Map(this.rows.map((row) => [row.id, row]));
+    let added = 0;
+    let skipped = 0;
+    let conflicted = 0;
+    for (const row of incoming || []) {
+      if (!row || typeof row.id !== 'string' || !row.id) { skipped += 1; continue }
+      const existing = known.get(row.id);
+      if (existing) {
+        skipped += 1;
+        if (existing.url !== row.url || existing.at !== row.at) conflicted += 1;
+        continue;
+      }
+      known.set(row.id, row);
+      this.rows.push(row);
+      const counter = /_(\d+)$/.exec(row.id);
+      if (counter) this.seq = Math.max(this.seq, Number(counter[1]));
+      this.append(row);
+      added += 1;
+    }
+    if (added) this.rows.sort((a, b) => a.at - b.at);
+    this.trim();
+    return { added, skipped, conflicted };
   }
 
   private append(row: TrafficExchange): void {

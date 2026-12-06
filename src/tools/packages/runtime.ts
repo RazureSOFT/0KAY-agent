@@ -12,6 +12,7 @@ import type { ToolContext, ToolResult, LlmCaller } from '../types.js';
 import { success, failure, egressOrDirect } from '../helpers.js';
 import { ensureDataDir } from '../deps.js';
 import { TrafficStore, EvidenceStore } from '../../analysis/runtime/records.js';
+import { exportTraffic, importTraffic } from '../../analysis/runtime/archive.js';
 import type { TrafficExchange } from '../../analysis/runtime/records.js';
 import { RecordingProxy } from '../../analysis/runtime/proxy.js';
 import { RuleSet, Notifier } from '../../analysis/runtime/policy.js';
@@ -280,12 +281,13 @@ export class TrafficLogTool extends Tool {
     return [
       'Append-only HTTP exchange ledger, scoped to the session.',
       'action=record stores one request/response pair (secret headers are redacted, bodies are bounded); action=list filters by host/method/status/tag; action=get reads one id; action=search looks through URL and bodies; action=stats counts by status and host.',
+      'action=export writes the exchanges for the given hosts to a portable archive; action=import merges one back. Import is additive and idempotent — rows already in the ledger win — and the archive carries a digest that is checked, so an edited or truncated archive is refused rather than half-imported.',
       'Use it to keep the wire evidence behind a finding without pasting raw traffic into the conversation.',
     ].join(' ');
   }
   get parameters(): Record<string, any> {
     return { type: 'object', required: ['action'], properties: {
-      action: { type: 'string', enum: ['record', 'list', 'get', 'search', 'stats'] },
+      action: { type: 'string', enum: ['record', 'list', 'get', 'search', 'stats', 'export', 'import'] },
       id: { type: 'string' }, method: { type: 'string' }, url: { type: 'string' },
       requestHeaders: { type: 'object' }, requestBody: { type: 'string' },
       status: { type: 'integer' }, responseHeaders: { type: 'object' }, responseBody: { type: 'string' },
@@ -293,6 +295,8 @@ export class TrafficLogTool extends Tool {
       host: { type: 'string' }, tag: { type: 'string' }, since: { type: 'number' },
       query: { type: 'string', description: 'search: substring to look for.' },
       limit: { type: 'integer', minimum: 1, maximum: 2000 },
+      hosts: { type: 'array', items: { type: 'string' }, description: 'export: exact hosts to include.' },
+      dir: { type: 'string', description: 'export/import: the archive directory; defaults to the data dir under traffic-archives.' },
     }};
   }
   async execute(args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
@@ -313,6 +317,21 @@ export class TrafficLogTool extends Tool {
         case 'get': return success(state.traffic.get(String(args.id || '')) || null);
         case 'search': return success(state.traffic.search(String(args.query || ''), args.limit));
         case 'stats': return success({ ...state.traffic.stats(), file: state.trafficFile || null });
+        case 'export': {
+          const hosts = Array.isArray(args.hosts) ? args.hosts.map(String) : [args.host].filter(Boolean).map(String);
+          if (!hosts.length) return failure('export needs the hosts to include; it will not write an archive of everything');
+          const dir = args.dir ? String(args.dir) : await ensureDataDir(path.join('traffic-archives', 'export'));
+          return success(exportTraffic(state.traffic, hosts, dir));
+        }
+        case 'import': {
+          const dir = args.dir ? String(args.dir) : await ensureDataDir(path.join('traffic-archives', 'export'));
+          const result = importTraffic(state.traffic, dir);
+          return success(result.conflicted
+            // Two different exchanges answering to one id: the row already here
+            // won, and the caller has to know the archive did not land whole.
+            ? { ...result, warning: `${result.conflicted} archived exchange(s) share an id with a different exchange already in the ledger; those were kept as they are` }
+            : result);
+        }
         default: return failure(`unknown action: ${args.action}`);
       }
     } catch (error) { return failure(error); }
