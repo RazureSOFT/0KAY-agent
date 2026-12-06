@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { ReconGraph } from '../../analysis/recon/graph.js'
 import { TraceStore } from '../../analysis/recon/traces.js'
 import { RecordFactTool, InsertAssetsTool, AddIntentTool, ProveGoalTool, GoalMetTool, SetConstraintsTool, GraphOverviewTool, SearchAllWorkerTracesTool, KillWorkTool, AddCompanyScopeTool, GetWorkerOutputTool, ListWorkerTracesTool } from './recon_ops.js'
+import { installEnricher } from './runtime.js'
+import { Enricher } from '../../analysis/runtime/enrich.js'
 import type { ToolContext } from '../types.js'
 
 // The RECON tool surface runs on a run context (graph + traces + live
@@ -40,6 +42,62 @@ test('insert_assets anchors discovered assets to the intent', async () => {
   const kinds = graph.toJSON().assets.map((asset) => asset.kind)
   assert.ok(kinds.includes('endpoint') && kinds.includes('service'))
   assert.ok(intent.assetIds.length >= 2, 'the anchor reached the intent node')
+})
+
+// Enrichment is the reason a freshly inserted asset is worth anything: the graph
+// knows a name, the probe turns it into an address and a title. What this pins is
+// the wiring — that inserting an asset asks for one — not the probe itself,
+// which `enrich.test.ts` covers with the network injected out.
+
+test('inserting an asset asks the engine to probe it', async () => {
+  const graph = new ReconGraph()
+  const asked: string[] = []
+  const enricher = new Enricher({
+    resolve: async (host) => { asked.push(`dns:${host}`); return { a: ['10.0.0.7'], aaaa: [], cname: [] } },
+    probe: async (url) => { asked.push(`http:${url}`); return { status: 200, title: 'Admin' } },
+  })
+  const context = contextWith(graph)
+  installEnricher(context, enricher)
+
+  const result = await new InsertAssetsTool().execute({ assets: ['admin.example.com', 'https://admin.example.com/login'] }, context)
+  assert.equal(result.success, true)
+  await enricher.drain()
+
+  assert.deepEqual(asked.sort(), ['dns:admin.example.com', 'http:https://admin.example.com/login'])
+  const assets = graph.toJSON().assets
+  const subdomain = assets.find((asset) => asset.kind === 'subdomain')!
+  assert.deepEqual(subdomain.attrs?.dns?.a, ['10.0.0.7'], 'the answer landed on the asset')
+  const endpoint = assets.find((asset) => asset.kind === 'endpoint')!
+  assert.equal(endpoint.attrs?.http?.title, 'Admin')
+})
+
+test('an ip asset is not probed: port scanning is a choice, not a side effect', async () => {
+  const graph = new ReconGraph()
+  const asked: string[] = []
+  const enricher = new Enricher({
+    resolve: async (host) => { asked.push(`dns:${host}`); return { a: [], aaaa: [], cname: [] } },
+    probe: async (url) => { asked.push(`http:${url}`); return { status: 200 } },
+  })
+  const context = contextWith(graph)
+  installEnricher(context, enricher)
+
+  await new InsertAssetsTool().execute({ assets: ['203.0.113.5'] }, context)
+  await enricher.drain()
+  assert.deepEqual(asked, [])
+})
+
+test('a failed probe is recorded on the asset, so unknown is not untested', async () => {
+  const graph = new ReconGraph()
+  const enricher = new Enricher({
+    probe: async () => { throw new Error('ECONNREFUSED') },
+  })
+  const context = contextWith(graph)
+  installEnricher(context, enricher)
+
+  await new InsertAssetsTool().execute({ assets: ['https://down.example.com/login'] }, context)
+  await enricher.drain()
+  const probed = graph.toJSON().assets.find((asset) => asset.key.includes('down.example.com') && asset.kind === 'endpoint')!
+  assert.match(String(probed.attrs?.error), /ECONNREFUSED/)
 })
 
 test('add_intent anchors to existing facts only, batch mode included', async () => {

@@ -28,7 +28,7 @@
 // was refused.
 
 import type { AuditEntry, GuardDecision, GuardRule } from '../guard.js';
-import { evaluateRules, summarizeCall } from '../guard.js';
+import { evaluateRules, platformBlock, summarizeCall } from '../guard.js';
 import { resolveRole, roleAllowsTool } from '../roles.js';
 
 /** Tools that cannot touch the world, so an approval prompt would be noise. */
@@ -141,7 +141,9 @@ export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorizat
       reason: decision.reason, rule: decision.rule,
       summary: summarizeCall(tool, args),
     });
-    return { allow: false, error: `${tool} blocked: ${decision.reason}` };
+    // The audit keeps the bare reason; the model gets the framing, or it reads
+    // this as a 403 from the target and starts trying to get around it.
+    return { allow: false, error: platformBlock(`${tool}: ${decision.reason}`) };
   }
 
   // 4. Plugins. A rewrite changes what gets approved, so it lands before the
@@ -159,7 +161,10 @@ export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorizat
     try {
       await deps.approve(args);
     } catch (error: any) {
-      return { allow: false, error: error.message };
+      // A refusal and a timeout are the same thing to the model: nothing ran.
+      // Framed like a rule block because "denied" is equally easy to mistake for
+      // the target refusing, and the remedy is the same — stop, ask a person.
+      return { allow: false, error: platformBlock(`the user did not approve it (${error.message})`) };
     }
   }
 

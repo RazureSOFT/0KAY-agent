@@ -17,6 +17,7 @@ import { RecordingProxy } from '../../analysis/runtime/proxy.js';
 import { RuleSet, Notifier } from '../../analysis/runtime/policy.js';
 import { LlmPool, SideQuestionBus } from '../../analysis/runtime/llm.js';
 import { enrichAsset, buildReport } from '../../analysis/runtime/report.js';
+import { Enricher } from '../../analysis/runtime/enrich.js';
 import type { Observation, ReportFinding } from '../../analysis/runtime/report.js';
 import type { InterceptAction, RuleMatch, Notice } from '../../analysis/runtime/policy.js';
 
@@ -28,6 +29,17 @@ interface RuntimeState {
   pool: LlmPool;
   questions: SideQuestionBus;
   enriched: Map<string, ReturnType<typeof enrichAsset>>;
+  /**
+   * The raw observations behind `enriched`, per asset key.
+   *
+   * Kept because `enrichAsset` is a fold: the folded result cannot be unfolded
+   * back into observations, so a second probe (DNS then HTTP) would otherwise
+   * have to re-derive what the first one saw. Observations are small, and this
+   * is what makes "merge, do not replace" possible at all.
+   */
+  observed: Map<string, Observation[]>;
+  /** Engine-side probes for assets that entered the graph. Lazily built. */
+  enricher?: Enricher;
   trafficFile?: string;
   providersBound: boolean;
   proxy?: RecordingProxy;
@@ -56,11 +68,80 @@ function getState(context: ToolContext): RuntimeState {
       pool: new LlmPool(),
       questions: new SideQuestionBus(),
       enriched: new Map(),
+      observed: new Map(),
       providersBound: false,
     };
     states.set(key, state);
   }
   return state;
+}
+
+/**
+ * The session's enrichment engine, built on first use.
+ *
+ * Gated by the same rules as the model's own requests: an intercept rule that
+ * says "never touch this host" has to bind the engine too, or the engine is a
+ * way around the rule. The gate reads the live rule set on every probe rather
+ * than capturing it, because rules are added while an assessment runs.
+ */
+export function enricherFor(context: ToolContext): Enricher {
+  const state = getState(context);
+  if (!state.enricher) {
+    state.enricher = new Enricher({
+      // `OKAY_ENRICH=off` is the whole-suite switch: a test that inserts assets
+      // must not open sockets, and a future test that forgets is covered by this
+      // rather than by remembering.
+      disabled: (process.env.OKAY_ENRICH || '').trim().toLowerCase() === 'off',
+      gate: (url) => {
+        const decision = interceptFor(context, { method: 'GET', url });
+        // Only an explicit block refuses. The `prompt` verdict means "a human
+        // should decide", and there is no human to ask from a background probe —
+        // so the probe proceeds, which is what the model's own request would do
+        // with approval granted. Refusing here instead would make enrichment
+        // silently skip every host no rule mentions, which is all of them.
+        return decision.verdict === 'block'
+          ? { allow: false, reason: `${decision.ruleId || 'a rule'}: ${decision.note}` }
+          : { allow: true };
+      },
+    });
+  }
+  return state.enricher;
+}
+
+/**
+ * Add observations for one asset and refold its summary.
+ *
+ * Append-and-refold rather than mutate the summary, because the summary is a
+ * view: a second probe that only learned the title must not erase the address
+ * the first one found. Duplicates are dropped so a host probed twice does not
+ * grow the list it is folded from.
+ */
+export function recordObservations(context: ToolContext, key: string, observations: Observation[]): void {
+  if (!observations.length) return
+  const state = getState(context)
+  const known = state.observed.get(key) || []
+  const seen = new Set(known.map((entry) => `${entry.kind}:${entry.name || ''}:${entry.value}`))
+  const added = observations.filter((entry) => {
+    const identity = `${entry.kind}:${entry.name || ''}:${entry.value}`
+    if (seen.has(identity)) return false
+    seen.add(identity)
+    return true
+  })
+  if (!added.length) return
+  const merged = [...known, ...added]
+  state.observed.set(key, merged)
+  state.enriched.set(key, enrichAsset(key, merged))
+}
+
+/**
+ * Install a specific engine for this session.
+ *
+ * The assessment runner may want its own worker count, and a test wants an
+ * engine with the network injected out — asserting that a probe was *queued*
+ * requires being able to see the queue.
+ */
+export function installEnricher(context: ToolContext, enricher: Enricher): void {
+  getState(context).enricher = enricher;
 }
 
 export interface OutboundRequest {
@@ -69,7 +150,6 @@ export interface OutboundRequest {
   headers?: Record<string, string>;
   body?: string;
 }
-
 /**
  * Apply this session's interception rules to an outbound request. Exported so
  * the HTTP tool goes through the same rules the model sees: a rule that only

@@ -28,7 +28,7 @@
 import type { Message, MessagePart, ToolCall } from '../../provider/mocr.js'
 import type { ToolResult } from '../../tools/types.js'
 import { streamAssistant, type StreamedTurn, type StreamUsage } from './stream.js'
-import { executeTools, nudgeIfStuck } from './tools.js'
+import { executeTools, nudgeIfStuck, outcomeText } from './tools.js'
 import type { LoopBus } from './events.js'
 
 /** What the loop should do after one iteration. */
@@ -74,7 +74,7 @@ export interface IterateDeps {
   /** Appends one message to the transcript and the session log. */
   record(message: Message): void
   supervisor: {
-    recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void
+    recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }, output?: string): void
     checkpoint?(): { tool: string; count: number; level: 1 | 2; directive: string } | null
   }
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult
@@ -201,6 +201,7 @@ export async function iterateStep(deps: IterateDeps): Promise<IterateOutcome> {
     args,
     toolResult.success,
     toolResult.rewritten ? { rawOutput: toolResult.rewritten.raw, by: toolResult.rewritten.by } : undefined,
+    outcomeText(toolResult),
   )
   deps.emitToolEvent(toolCall.name, args, toolResult, Date.now())
   deps.record({

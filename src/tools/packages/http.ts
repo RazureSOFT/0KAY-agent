@@ -4,6 +4,7 @@ import { success, failure, egressOrDirect } from '../helpers.js'
 import { interceptFor, recordExchange } from './runtime.js'
 import { coreHttpBase } from '../../connection.js'
 import { compactOutput } from '../compact.js'
+import { platformBlock } from '../../agent/guard.js'
 
 // An HTTP request tool, reduced to what an agent actually needs from
 // one: send exactly the request you meant to send, and see exactly what came
@@ -76,7 +77,10 @@ export class HttpRequestTool extends Tool {
         status: 0, responseBody: `blocked by interception rule ${decision.ruleId}`,
         tags: ['blocked'],
       })
-      return failure(`blocked by interception rule ${decision.ruleId}: ${decision.note}`)
+      // Framed as a platform decision. The ledger row above keeps the plain
+      // reason; what the model reads must not look like the target's WAF, or it
+      // spends the next turns trying to get around a rule instead of the target.
+      return failure(platformBlock(`interception rule ${decision.ruleId}: ${decision.note}`))
     }
     const outbound = decision.request
       ? { method: decision.request.method, url: decision.request.url, headers: decision.request.headers, body: decision.request.body }

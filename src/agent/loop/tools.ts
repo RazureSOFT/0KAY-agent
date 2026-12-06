@@ -49,7 +49,7 @@ export interface ToolsStageDeps {
   taskId: string;
   sessionId: string;
   supervisor: {
-    recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void;
+    recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }, output?: string): void;
     /**
      * Asked after each batch whether the model is stuck.
      *
@@ -86,6 +86,30 @@ export interface ToolsStageDeps {
 }
 
 const RULE_GATE_LIMIT = 3;
+
+/**
+ * The part of a tool result a refusal would be written in.
+ *
+ * Not `JSON.stringify` of the whole result: a bash call can return megabytes of
+ * stdout, and building that string to look at its first few thousand characters
+ * is the kind of cost that only shows up on the one call that matters. The known
+ * fields are checked first, which covers every tool that produces text.
+ */
+export function outcomeText(result: ToolResult): string {
+  if (result.error) return String(result.error).slice(0, 8000);
+  const data: any = result.data;
+  if (!data) return '';
+  if (typeof data === 'string') return data.slice(0, 8000);
+  const text = [data.stdout, data.stderr, data.body, data.output, data.message, data.content]
+    .filter((value) => typeof value === 'string')
+    .join('\n');
+  if (text) return text.slice(0, 8000);
+  try {
+    return JSON.stringify(data).slice(0, 8000);
+  } catch {
+    return '';
+  }
+}
 
 /**
  * Tell the model it is stuck, while it still has turns left.
@@ -129,6 +153,9 @@ export async function executeTools(
       call.arguments,
       toolResult.success,
       toolResult.rewritten ? { rawOutput: toolResult.rewritten.raw, by: toolResult.rewritten.by } : undefined,
+      // What the tool said, so a refusal can be told from a mistake. The
+      // supervisor keeps only the classification, not this text.
+      outcomeText(toolResult),
     );
     deps.emitToolEvent(call.name, call.arguments, toolResult, Date.now());
 

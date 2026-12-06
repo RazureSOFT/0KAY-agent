@@ -19,3 +19,9 @@ import { join } from 'node:path'
 if (!process.env.AGENT_DATA_DIR) {
   process.env.AGENT_DATA_DIR = mkdtempSync(join(tmpdir(), '0kay-test-'))
 }
+
+// Asset enrichment probes the network as a side effect of `insert_assets`.
+// A test that inserts an asset is not asking for a DNS lookup, and a suite that
+// makes thousands of them is not a scan. Off by default here; a test that wants
+// the engine installs one with its own resolvers.
+process.env.OKAY_ENRICH = 'off'

@@ -1,7 +1,9 @@
 import { Tool } from '../types.js'
 import type { ToolContext, ToolResult } from '../types.js'
 import { success, failure } from '../helpers.js'
-import type { ReconGraph } from '../../analysis/recon/graph.js'
+import { enricherFor, recordObservations } from './runtime.js'
+import type { ProbeJob } from '../../analysis/runtime/enrich.js'
+import type { ReconGraph, Asset } from '../../analysis/recon/graph.js'
 import type { TraceStore } from '../../analysis/recon/traces.js'
 
 // The recon tool surface: stable names, argument shapes and model-facing
@@ -183,8 +185,50 @@ export class InsertAssetsTool extends Tool {
         for (const asset of created) if (!known.has(asset.id)) intent.assetIds.push(asset.id)
       }
     }
+    // Enrichment starts here rather than when the model thinks to ask. What a
+    // name resolves to and what a web asset answers with are mechanical, and
+    // every later decision needs them — leaving it to the model means it happens
+    // late, unevenly, and only for the assets that happen to get looked at.
+    // Fire-and-forget on purpose: the insert returns now, the probes report back
+    // through the graph.
+    const enrich = enricherFor(context)
+    for (const asset of created) {
+      const job = probeJobFor(asset)
+      if (!job) continue
+      enrich.enqueue(job, (result) => {
+        graph.observe(asset.id, result.kind === 'dns'
+          ? { dns: { ...(result.detail as any), at: new Date(result.at).toISOString() } }
+          : { http: { ...(result.detail as any), at: new Date(result.at).toISOString() } })
+        if (result.error) graph.observe(asset.id, { error: result.error })
+        recordObservations(context, asset.key, result.observations)
+      })
+    }
     return success({ ids: created.map((asset) => asset.id), assets: created.map((asset) => ({ id: asset.id, kind: asset.kind, key: asset.key })) })
   }
+}
+
+/**
+ * What can be learned about this asset, if anything.
+ *
+ * Only two kinds have a mechanical answer: a name resolves, and a web asset
+ * answers. An `ip` asset has nothing to look up — probing it would mean port
+ * scanning, which is an action the model has to choose, not a side effect of
+ * writing a row.
+ */
+function probeJobFor(asset: Asset): ProbeJob | null {
+  if (asset.kind === 'root_domain' || asset.kind === 'subdomain') {
+    return { kind: 'dns', key: asset.id, host: asset.key }
+  }
+  if (asset.kind === 'service' || asset.kind === 'endpoint') {
+    // `service` keys are host:port without a scheme. The port is the only clue
+    // to which one to try, and getting it wrong records a probe failure for
+    // every TLS service — so the two conventional TLS ports pick https.
+    const port = Number(asset.key.split(':').pop() || '')
+    const scheme = port === 443 || port === 8443 ? 'https' : 'http'
+    const url = /^https?:\/\//i.test(asset.key) ? asset.key : `${scheme}://${asset.key}`
+    return { kind: 'http', key: asset.id, url }
+  }
+  return null
 }
 
 /** add_intent — ported from agent/tools.go addIntent(); batch, anchored to existing facts/findings. */

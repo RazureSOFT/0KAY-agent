@@ -372,3 +372,38 @@ test('unattributed companies sort last', () => {
   const rows = graph.companies()
   assert.equal(rows[rows.length - 1].company, '')
 })
+
+// What was observed about an asset is not what identifies it: `key` is compared
+// to deduplicate, and a status code or an address changes every time it is
+// probed. Keeping them apart is what makes an asset stable across observations.
+
+test('observations merge onto an asset without touching its identity', () => {
+  const graph = new ReconGraph()
+  const asset = graph.addAsset('https://api.example.com/v1')
+
+  graph.observe(asset.id, { dns: { a: ['10.0.0.1'] } })
+  graph.observe(asset.id, { http: { status: 200, title: 'API' } })
+
+  const stored = graph.toJSON().assets.find((entry) => entry.id === asset.id)!
+  assert.equal(stored.key, asset.key, 'the identity did not move')
+  assert.equal(stored.kind, asset.kind)
+  assert.deepEqual(stored.attrs?.dns?.a, ['10.0.0.1'], 'the first observation survived the second')
+  assert.equal(stored.attrs?.http?.title, 'API')
+  assert.ok(stored.attrs?.observedAt)
+})
+
+test('an error sits beside what did work, so "unknown" and "unreachable" differ', () => {
+  const graph = new ReconGraph()
+  const asset = graph.addAsset('down.example.com')
+  graph.observe(asset.id, { dns: { a: ['10.0.0.2'] } })
+  graph.observe(asset.id, { error: 'ECONNREFUSED' })
+  const stored = graph.toJSON().assets.find((entry) => entry.id === asset.id)!
+  assert.deepEqual(stored.attrs?.dns?.a, ['10.0.0.2'])
+  assert.equal(stored.attrs?.error, 'ECONNREFUSED')
+})
+
+test('observing an asset that is not in the graph is a no-op, not a new asset', () => {
+  const graph = new ReconGraph()
+  assert.equal(graph.observe('a_missing', { error: 'x' }), null)
+  assert.deepEqual(graph.toJSON().assets, [])
+})

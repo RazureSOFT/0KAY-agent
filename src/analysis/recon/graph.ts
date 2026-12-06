@@ -47,7 +47,25 @@ export interface Asset {
   parentId?: string
   /** Owning organisation, when the caller knows it. Assets without one stay unowned. */
   company?: string
+  /**
+   * What has been observed about this asset, keyed by observation family.
+   *
+   * Filled by the enrichment engine rather than by the model: `dns` holds the
+   * A/AAAA/CNAME answers, `http` the status, title and server of one probe.
+   * Kept apart from the identity fields above on purpose — `key` is deduplicated
+   * and compared, and a value that changes every time the asset is probed must
+   * not be part of what makes two assets the same.
+   */
+  attrs?: AssetAttrs
   createdAt: string
+}
+
+export interface AssetAttrs {
+  dns?: { a?: string[]; aaaa?: string[]; cname?: string[]; at?: string }
+  http?: { status?: number; title?: string; contentLength?: number; server?: string; contentType?: string; at?: string }
+  /** Set when the last observation attempt failed, so "unknown" is distinguishable from "not tried". */
+  error?: string
+  observedAt?: string
 }
 
 export type ExplorationKind = 'goal' | 'intent' | 'fact' | 'finding' | 'hint' | 'digest'
@@ -297,6 +315,24 @@ export class ReconGraph {
     }
     this.assets.set(asset.id, asset)
     this.byKey.set(`${asset.kind}:${asset.key}`, asset.id)
+    this.changed()
+    return asset
+  }
+
+  /**
+   * Record what was observed about an asset, merging with what is already known.
+   *
+   * Merged rather than replaced: DNS and HTTP arrive from separate probes, and
+   * the second must not erase the first. An `error` is kept alongside whatever
+   * succeeded, because "we resolved it but the web probe failed" is a different
+   * state from "we know nothing", and a report that cannot tell them apart will
+   * call an unreachable host untested.
+   */
+  observe(id: string, patch: AssetAttrs): Asset | null {
+    const asset = this.assets.get(id)
+    if (!asset) return null
+    const at = new Date().toISOString()
+    asset.attrs = { ...(asset.attrs || {}), ...patch, observedAt: at }
     this.changed()
     return asset
   }

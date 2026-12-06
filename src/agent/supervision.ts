@@ -1,3 +1,5 @@
+import { PLATFORM_BLOCK_MARKER } from './guard.js';
+
 export type DeliveryStatus = 'GREEN' | 'YELLOW' | 'RED';
 
 export interface ToolTraceEntry {
@@ -21,6 +23,16 @@ export interface ToolTraceEntry {
   rawOutput?: string;
   /** Which plugin rewrote it, so a wrong rewrite has a name attached to it. */
   rewrittenBy?: string;
+  /**
+   * Who said no, when the call failed because something refused it.
+   *
+   * `platform` is 0KAY refusing before the call ran; `target` is the world
+   * refusing it — a 403, a rate limit, a captcha, `permission denied`. The two
+   * need opposite advice: a target refusal means change technique, a platform
+   * refusal means no technique will work and a person has to decide. `undefined`
+   * on a failure means the call itself was wrong, which is a third answer again.
+   */
+  refusal?: 'platform' | 'target';
 }
 
 export interface DeliveryReport {
@@ -30,6 +42,8 @@ export interface DeliveryReport {
   evidence: string[];
   mutations: number;
   repeats: number;
+  /** Calls something refused, split by who refused. See `ToolTraceEntry.refusal`. */
+  refusals: { platform: number; target: number };
 }
 
 /**
@@ -62,6 +76,36 @@ const VERIFY_PATTERNS: Array<{ label: string; re: RegExp }> = [
 
 const DEFAULT_REPEAT_THRESHOLD = 3;
 const MAX_TRACE = 400;
+
+/**
+ * What a refusal looks like in a tool's own output.
+ *
+ * Deliberately about *refusal* rather than about WAFs: `permission denied` is a
+ * local refusal, `403` is a remote one, and both mean the same thing to the next
+ * decision — repeating the call will not help. A word boundary on both sides so
+ * a path like `/api/403-codes` or a field like `deniedCount` does not match.
+ */
+const REFUSAL = /(?<!\w)(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied|unauthorized|401)(?!\w)/i;
+
+/** Does this output read as something refusing the call rather than the call failing? */
+export function looksRefused(text: string): boolean {
+  return REFUSAL.test(String(text || '').slice(0, 8000));
+}
+
+/**
+ * Who refused, if anyone.
+ *
+ * The platform case is checked first and separately: a platform refusal also
+ * contains words like "forbidden", so a single test would file it under "the
+ * target blocked me" and the model would spend its next turn looking for another
+ * way past a rule that refuses every way.
+ */
+export function refusalKind(success: boolean, output: string): 'platform' | 'target' | undefined {
+  if (success) return undefined;
+  const text = String(output || '');
+  if (text.includes(PLATFORM_BLOCK_MARKER)) return 'platform';
+  return looksRefused(text) ? 'target' : undefined;
+}
 /**
  * How much of a rewritten output to keep.
  *
@@ -130,8 +174,15 @@ export class DeliverySupervisor {
     this.stuckThreshold = Math.max(3, options.stuckThreshold ?? this.repeatThreshold + 1);
   }
 
-  recordToolCall(name: string, rawArgs: string | Record<string, any>, success: boolean, rewrite?: { rawOutput: string; by: string }): void {
+  recordToolCall(
+    name: string,
+    rawArgs: string | Record<string, any>,
+    success: boolean,
+    rewrite?: { rawOutput: string; by: string },
+    output?: string,
+  ): void {
     const args = normalizeArgs(rawArgs);
+    const refusal = refusalKind(success, output || '');
     this.trace.push({
       name,
       fingerprint: fingerprint(name, args),
@@ -142,6 +193,7 @@ export class DeliverySupervisor {
       // tool's own verdict, so a plugin that returns cheerful text for a failed
       // command does not get to change what the gate sees.
       ...(rewrite ? { rawOutput: rewrite.rawOutput.slice(0, MAX_REWRITE_KEPT), rewrittenBy: rewrite.by } : {}),
+      ...(refusal ? { refusal } : {}),
     });
     if (this.trace.length > MAX_TRACE) this.trace.splice(0, this.trace.length - MAX_TRACE);
   }
@@ -175,16 +227,18 @@ export class DeliverySupervisor {
    * changes the fingerprint and leaves the behaviour identical. Nothing else
    * between the failures is what makes the run a loop instead of debugging.
    */
-  private failingRun(): { tool: string; count: number } | null {
+  private failingRun(): { tool: string; count: number; refusals: Array<'platform' | 'target'> } | null {
     const last = this.trace[this.trace.length - 1];
     if (!last || last.success) return null;
     let count = 0;
+    const refusals: Array<'platform' | 'target'> = [];
     for (let index = this.trace.length - 1; index >= 0; index--) {
       const entry = this.trace[index];
       if (entry.success || entry.name !== last.name) break;
       count += 1;
+      if (entry.refusal) refusals.push(entry.refusal);
     }
-    return { tool: last.name, count };
+    return { tool: last.name, count, refusals };
   }
 
   /**
@@ -203,7 +257,14 @@ export class DeliverySupervisor {
     if (previous && run.count - previous < 2) return null;
     this.nudged.set(run.tool, run.count);
     const level: 1 | 2 = previous ? 2 : 1;
-    return { tool: run.tool, count: run.count, level, directive: stuckDirective(run.tool, run.count, level) };
+    // What the failures were is what the advice has to be. "The same tool keeps
+    // failing" and "the target keeps refusing you" are the same count and
+    // different problems: the first is a wrong command, the second is a wrong
+    // approach, and a platform refusal is neither — no approach gets past it.
+    const kind = run.refusals.includes('platform')
+      ? 'platform'
+      : run.refusals.length === run.count ? 'target' : 'error';
+    return { tool: run.tool, count: run.count, level, directive: stuckDirective(run.tool, run.count, level, kind) };
   }
 
   private evidenceKinds(): string[] {
@@ -220,6 +281,11 @@ export class DeliverySupervisor {
     const warnings: string[] = [];
     let status: DeliveryStatus = 'GREEN';
 
+    const refusals = {
+      platform: this.trace.filter((entry) => entry.refusal === 'platform').length,
+      target: this.trace.filter((entry) => entry.refusal === 'target').length,
+    };
+
     if (repeats.count >= this.repeatThreshold) {
       status = 'RED';
       reasons.push(`Suspect loop: the same tool call repeated ${repeats.count} times (${repeats.fingerprint.slice(0, 60)})`);
@@ -228,6 +294,16 @@ export class DeliverySupervisor {
       if (status !== 'RED') status = 'YELLOW';
       reasons.push(`${mutations} file change(s) but no verification evidence (test / build / typecheck)`);
     }
+    // A target refusal is a result worth carrying into the report: "the endpoint
+    // answered 403" is a finding about the target, not a failure of the task. A
+    // platform refusal is the opposite — it is about us, and a delivery built on
+    // work that was partly refused should say so.
+    if (refusals.target > 0) {
+      warnings.push(`${refusals.target} call(s) were refused by the target (403 / rate limit / captcha / permission) — that is a result, not a bug, and belongs in the report as a fact`);
+    }
+    if (refusals.platform > 0) {
+      warnings.push(`${refusals.platform} call(s) were refused by 0KAY itself (rule, intercept or approval) — the delivery does not cover what those calls would have done`);
+    }
     if (mutations === 0 && evidence.length === 0) {
       warnings.push('No file changes and no verification commands — this is an answer-only delivery');
     }
@@ -235,7 +311,7 @@ export class DeliverySupervisor {
       reasons.push(evidence.length ? `Delivery has verification evidence: ${evidence.join(', ')}` : 'No mutation risk — delivery accepted');
     }
 
-    return { status, reasons, warnings, evidence, mutations, repeats: repeats.count };
+    return { status, reasons, warnings, evidence, mutations, repeats: repeats.count, refusals };
   }
 
   evaluateDelivery(_finalText: string): DeliveryReport {
@@ -254,10 +330,29 @@ export class DeliverySupervisor {
  * Both levels name the tool and the count, because a model reading its own
  * transcript sees the failed calls but not the pattern — that is exactly the
  * judgement it is failing to make. Neither level claims to know *why* it is
- * failing; guessing at the cause would be a second wrong answer on top of the
- * first.
+ * failing beyond what the output showed; guessing at the cause would be a second
+ * wrong answer on top of the first.
+ *
+ * The three kinds are not interchangeable advice. A wrong command is fixed, a
+ * target refusal is worked around, and a platform refusal is neither: repeating
+ * it in any form is refused by the same rule, so the only moves left are another
+ * approach to the goal or a question to the user.
  */
-function stuckDirective(tool: string, count: number, level: 1 | 2): string {
+function stuckDirective(tool: string, count: number, level: 1 | 2, kind: 'platform' | 'target' | 'error'): string {
+  if (kind === 'platform') {
+    return [
+      `Runtime note: \`${tool}\` was refused by 0KAY itself ${count} times in a row — not by the target.`,
+      'This is a policy decision, not an obstacle: rewriting the command, changing the encoding or splitting it up will be refused by the same rule.',
+      'Do not retry it. Reach the goal another way, or ask the user whether this is meant to be allowed.',
+    ].join(' ');
+  }
+  if (kind === 'target') {
+    return [
+      `Runtime note: the last ${count} \`${tool}\` calls were all refused by the target — a 403, a rate limit, a captcha or a permission check.`,
+      'Repeating the request will produce the same refusal. Change technique: a different endpoint or parameter, a different encoding, slower pacing, or record what you learned as a fact and move on.',
+      'A refusal is a result — write it down rather than retrying it.',
+    ].join(' ');
+  }
   if (level === 1) {
     return [
       `Runtime note: \`${tool}\` has failed ${count} times in a row with no other action in between.`,

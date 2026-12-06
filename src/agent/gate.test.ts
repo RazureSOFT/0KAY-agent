@@ -16,7 +16,7 @@ function gateInput(overrides: Partial<GateInput> = {}): GateInput {
     approach: 'edit SettingsPage.vue, then run vue-tsc',
     completionRate: 100,
     trace: [],
-    delivery: { status: 'GREEN', reasons: [], warnings: [], evidence: [], mutations: 1, repeats: 0 },
+    delivery: { status: 'GREEN', reasons: [], warnings: [], evidence: [], mutations: 1, repeats: 0, refusals: { platform: 0, target: 0 } },
     transcript: '',
     touched: ['src/SettingsPage.vue'],
     ...overrides,
@@ -213,7 +213,7 @@ test('plan before code: a read-only task owes no plan', async () => {
   const gate = new QualityGate({ settings: { mode: 'full' } });
   gate.updateIntents([{ id: 'i1', description: 'explain the gate', status: 'done', evidence: 'read gate.ts' }]);
   const outcome = await gate.evaluate(
-    gateInput({ delivery: { status: 'GREEN', reasons: [], warnings: [], evidence: [], mutations: 0, repeats: 0 } }),
+    gateInput({ delivery: { status: 'GREEN', reasons: [], warnings: [], evidence: [], mutations: 0, repeats: 0, refusals: { platform: 0, target: 0 } } }),
     async () => '{"verdict":"pass"}',
   );
   assert.equal(outcome.pass, true, 'answering a question is not a change and must not need a plan');

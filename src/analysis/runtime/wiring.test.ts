@@ -191,7 +191,10 @@ test('an interception rule decides before the request leaves', async () => {
 
   const refused = await registry.get('http_request')!.execute({ url: 'https://blocked.test/x' }, context);
   assert.equal(refused.success, false);
-  assert.match(refused.error || '', /blocked by interception rule/);
+  assert.match(refused.error || '', /interception rule/);
+  // And it says who refused. Without this the model reads a bare "blocked" as a
+  // 403 from the target and spends its turns trying to get around a rule.
+  assert.match(refused.error || '', /platform policy, not target defence/);
 
   const ledger = await registry.get('traffic_log')!.execute({ action: 'list', tag: 'blocked' }, context);
   assert.equal(ledger.data.length, 1);

@@ -26,6 +26,43 @@
 
 export type GuardVerdict = 'allow' | 'block';
 
+/**
+ * The marker every platform refusal starts with.
+ *
+ * Exported because it is read in a second place: the supervisor classifies a
+ * failed call by its output, and "the platform refused this" must not be counted
+ * as "the target refused this" — the advice that follows is opposite. One
+ * constant, so the two cannot drift apart.
+ */
+export const PLATFORM_BLOCK_MARKER = '[platform policy, not target defence]';
+
+/**
+ * How a refusal is phrased, and why it is phrased that way.
+ *
+ * A bare "blocked by rule X" or "the user refused" reads exactly like a 403 from
+ * the target. An agent's instinct at a 403 is to defeat it — rewrite the
+ * command, swap the payload, change the encoding, retry — which is both futile
+ * here (the platform refuses the class of action, not one string) and wrong (it
+ * is a policy decision, not an obstacle). Naming the source removes the
+ * misreading: the model pivots to another approach instead of evading this one.
+ *
+ * The audit entry keeps the bare reason. Only what the model reads carries the
+ * banner, because the banner is about interpretation, not about the record.
+ *
+ * Not applied to every refusal: "explorer sub-agents run strictly read-only"
+ * already names itself as internal, and a banner on every message is a banner
+ * the model learns to skip.
+ */
+export function platformBlock(reason: string): string {
+  const why = String(reason || '').trim() || 'no reason was recorded';
+  return [
+    `${PLATFORM_BLOCK_MARKER} This call was refused by 0KAY itself, before it ran.`,
+    `Reason: ${why}.`,
+    'The operation is forbidden. Retrying it in another form — rewriting the command, changing the encoding, splitting it up — will be refused the same way.',
+    'Change approach, or ask the user what they want instead.',
+  ].join(' ');
+}
+
 export interface AuditEntry {
   /** Milliseconds since epoch. */
   at: number;

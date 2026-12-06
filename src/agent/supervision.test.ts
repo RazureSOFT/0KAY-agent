@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DeliverySupervisor, supervisionDirective } from './supervision.js';
+import { DeliverySupervisor, refusalKind, supervisionDirective } from './supervision.js';
+import { platformBlock } from './guard.js';
 
 test('doom-loop: repeated identical calls escalate delivery to RED', () => {
   const s = new DeliverySupervisor({ repeatThreshold: 3 });
@@ -131,4 +132,57 @@ test('reset clears the nudge bookkeeping too', () => {
   s.reset();
   for (let i = 0; i < 4; i++) s.recordToolCall('bash', { command: `again ${i}` }, false);
   assert.equal(s.checkpoint()!.level, 1, 'a new task starts at the polite level');
+});
+
+// "Failed" is three different problems. The advice has to match the problem, or
+// the nudge sends the model to fix the wrong thing: a target refusing you is not
+// a typo, and a platform rule is not something another technique gets around.
+
+test('a target refusal is attributed to the target, not to the command', () => {
+  assert.equal(refusalKind(false, 'HTTP/1.1 403 Forbidden'), 'target');
+  assert.equal(refusalKind(false, 'rate limit exceeded, retry later'), 'target');
+  assert.equal(refusalKind(false, 'Permission denied (publickey)'), 'target');
+  assert.equal(refusalKind(false, 'gcc: error: unknown option -Q'), undefined);
+  assert.equal(refusalKind(true, 'HTTP/1.1 403 Forbidden'), undefined, 'a success is not a refusal');
+});
+
+test('a platform refusal is not filed as the target blocking you', () => {
+  // The platform message contains "forbidden", so a single regex would put it in
+  // the wrong bucket and the model would go looking for another way past a rule
+  // that refuses every way.
+  const message = platformBlock('bash: refused by rule "no-delete"');
+  assert.equal(refusalKind(false, message), 'platform');
+});
+
+test('a refusal run gives advice about technique, not about the command', () => {
+  const s = new DeliverySupervisor();
+  for (let i = 0; i < 4; i++) {
+    s.recordToolCall('bash', { command: `curl -s https://t/x${i}` }, false, undefined, 'HTTP/1.1 403 Forbidden');
+  }
+  const signal = s.checkpoint();
+  assert.ok(signal);
+  assert.match(signal!.directive, /refused by the target/);
+  assert.match(signal!.directive, /Change technique/);
+});
+
+test('a platform refusal run says no technique will work', () => {
+  const s = new DeliverySupervisor();
+  for (let i = 0; i < 4; i++) {
+    s.recordToolCall('bash', { command: `rm -rf build${i}` }, false, undefined, platformBlock('rule "no-delete"'));
+  }
+  const signal = s.checkpoint();
+  assert.ok(signal);
+  assert.match(signal!.directive, /refused by 0KAY itself/);
+  assert.match(signal!.directive, /ask the user/);
+});
+
+test('the report counts refusals by who made them', () => {
+  const s = new DeliverySupervisor();
+  s.recordToolCall('bash', { command: 'curl https://t/a' }, false, undefined, 'HTTP/1.1 403 Forbidden');
+  s.recordToolCall('bash', { command: 'rm -rf /' }, false, undefined, platformBlock('no-delete'));
+  s.recordToolCall('bash', { command: 'ls' }, true, undefined, 'a.ts b.ts');
+  const report = s.report();
+  assert.deepEqual(report.refusals, { platform: 1, target: 1 });
+  assert.ok(report.warnings.some((w) => /refused by the target/.test(w)));
+  assert.ok(report.warnings.some((w) => /refused by 0KAY itself/.test(w)));
 });

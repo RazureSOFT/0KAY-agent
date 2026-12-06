@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AuditLog,
+  PLATFORM_BLOCK_MARKER,
   evaluateRules,
   parseRules,
+  platformBlock,
   ruleMatches,
   searchableText,
   summarizeCall,
@@ -203,4 +205,23 @@ test('searchable text includes nested argument values', () => {
   // miss it.
   const text = searchableText('http_request', { headers: { 'X-Thing': 'rm -rf' } });
   assert.match(text, /rm -rf/);
+});
+
+// A refusal has to say who refused. The failure this prevents is specific: a
+// bare "blocked" reads like the target's 403, and an agent's instinct at a 403
+// is to defeat it rather than to stop.
+
+test('a platform refusal names itself, and says retrying will not help', () => {
+  const message = platformBlock('bash: rm -rf is forbidden by rule "no-delete"');
+  assert.ok(message.startsWith(PLATFORM_BLOCK_MARKER), 'the marker must lead, or the reason is read first');
+  assert.match(message, /rm -rf is forbidden/);
+  assert.match(message, /refused by 0KAY itself/);
+  assert.match(message, /will be refused the same way/);
+  assert.match(message, /ask the user/);
+});
+
+test('a refusal with no reason still says something usable', () => {
+  const message = platformBlock('');
+  assert.match(message, /no reason was recorded/);
+  assert.ok(message.includes(PLATFORM_BLOCK_MARKER));
 });
