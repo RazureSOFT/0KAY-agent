@@ -221,6 +221,25 @@ test('notifications reach a webhook or a file, and a failure stays visible', asy
   }, context);
   assert.equal(failed.data.delivered, false);
   assert.match(failed.data.error || '', /500/);
+
+  // A chat platform answers 200 for a message it refused. The notice must not
+  // claim delivery on the strength of the status, or the person who configured
+  // the channel finds out by not being told about a finding.
+  const chat: string[] = [];
+  setNotifyTransport(async (_url, body) => {
+    chat.push(body);
+    return { ok: true, status: 200, body: '{"errcode":310000,"errmsg":"sign not match"}' };
+  });
+  const refusedByPlatform = await registry.get('notify')!.execute({
+    action: 'send', title: 'third', channel: 'dingtalk', url: 'https://oapi.dingtalk.com/robot/send?access_token=x', secret: 'SECabc',
+  }, context);
+  assert.equal(refusedByPlatform.data.delivered, false);
+  assert.match(refusedByPlatform.data.error || '', /sign not match/);
+
+  // And the body it sent was the shape the platform expects, not our own JSON.
+  const sentBody = JSON.parse(chat[chat.length - 1] || '{}');
+  assert.equal(sentBody.msgtype, 'text');
+  assert.match(String(sentBody.text?.content || ''), /third/);
   setNotifyTransport(null);
 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), '0kay-notify-'));

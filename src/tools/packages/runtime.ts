@@ -18,6 +18,7 @@ import { RuleSet, Notifier } from '../../analysis/runtime/policy.js';
 import { LlmPool, SideQuestionBus } from '../../analysis/runtime/llm.js';
 import { enrichAsset, buildReport } from '../../analysis/runtime/report.js';
 import { Enricher } from '../../analysis/runtime/enrich.js';
+import { buildDelivery, needsUrl, parseReply, type ChannelKind } from '../../analysis/runtime/channels.js';
 import type { Observation, ReportFinding } from '../../analysis/runtime/report.js';
 import type { InterceptAction, RuleMatch, Notice } from '../../analysis/runtime/policy.js';
 
@@ -164,7 +165,14 @@ export function interceptFor(context: ToolContext, request: OutboundRequest) {
   });
 }
 
-type NotifyPost = (url: string, body: string) => Promise<{ ok: boolean; status: number }>;
+/**
+ * The transport returns the reply body as well as the status.
+ *
+ * Not a convenience: DingTalk and Feishu answer 200 for a message they refused,
+ * so the body is where their verdict lives. A transport that dropped it would
+ * make every malformed message look delivered.
+ */
+type NotifyPost = (url: string, body: string) => Promise<{ ok: boolean; status: number; body?: string }>;
 
 let notifyPost: NotifyPost = async (url, body) => {
   const response = await egressOrDirect(url, {
@@ -172,14 +180,14 @@ let notifyPost: NotifyPost = async (url, body) => {
     headers: { 'content-type': 'application/json' },
     body,
   }, 15_000);
-  return { ok: response.ok, status: response.status };
+  return { ok: response.ok, status: response.status, body: await response.text().catch(() => '') };
 };
 
 /** Replace the webhook transport (tests use this; production goes through egress). */
 export function setNotifyTransport(fn: NotifyPost | null): void {
   notifyPost = fn || (async (url, body) => {
     const response = await egressOrDirect(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body }, 15_000);
-    return { ok: response.ok, status: response.status };
+    return { ok: response.ok, status: response.status, body: await response.text().catch(() => '') };
   });
 }
 
@@ -399,6 +407,7 @@ export class NotifyTool extends Tool {
     return [
       'Outbound notices with deduplication and a rate limit.',
       'action=send records a notice and delivers it through the configured channel; action=list shows history; action=stats reports delivered/failed/suppressed.',
+      'channel=log records locally only; file appends to the data dir; webhook POSTs the notice as JSON; dingtalk and feishu shape the body those platforms require and read their verdict — both answer 200 for a message they refused, so the reply body decides what "delivered" means.',
       'A failed or suppressed delivery is recorded on the notice instead of being reported as sent.',
     ].join(' ');
   }
@@ -406,8 +415,9 @@ export class NotifyTool extends Tool {
     return { type: 'object', required: ['action'], properties: {
       action: { type: 'string', enum: ['send', 'list', 'stats'] },
       level: { type: 'string', enum: ['info', 'warn', 'error'] }, title: { type: 'string' },
-      body: { type: 'string' }, channel: { type: 'string', enum: ['log', 'webhook', 'file'], description: 'log records locally only; webhook POSTs JSON to url; file appends to the data dir.' },
-      url: { type: 'string', description: 'webhook: destination URL (goes through the egress proxy).' },
+      body: { type: 'string' }, channel: { type: 'string', enum: ['log', 'webhook', 'dingtalk', 'feishu', 'file'] },
+      url: { type: 'string', description: 'webhook/dingtalk/feishu: destination URL (goes through the egress proxy).' },
+      secret: { type: 'string', description: 'dingtalk: the signing secret, when the bot has one.' },
     }};
   }
   async execute(args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
@@ -416,13 +426,18 @@ export class NotifyTool extends Tool {
       switch (args.action) {
         case 'send': {
           if (!args.title) return failure('send needs a title');
-          const channel = String(args.channel || 'log');
+          const channel = String(args.channel || 'log') as ChannelKind;
           let deliver: ((notice: Notice) => void | Promise<void>) | undefined;
-          if (channel === 'webhook') {
-            if (!args.url) return failure('the webhook channel needs a url');
+          if (needsUrl(channel)) {
+            if (!args.url) return failure(`the ${channel} channel needs a url`);
             deliver = async (notice) => {
-              const response = await notifyPost(String(args.url), JSON.stringify(notice));
-              if (!response.ok) throw new Error(`webhook returned ${response.status}`);
+              const request = buildDelivery(channel, String(args.url), notice, { secret: args.secret })
+              if (!request) throw new Error(`the ${channel} channel needs a url`)
+              const response = await notifyPost(request.url, request.body);
+              // The status is not the answer for a chat platform: it answers 200
+              // for a message it refused, with the verdict in the body.
+              const verdict = parseReply(channel, response.status, response.body || '')
+              if (!verdict.ok) throw new Error(verdict.error)
             };
           } else if (channel === 'file') {
             deliver = async (notice) => {
