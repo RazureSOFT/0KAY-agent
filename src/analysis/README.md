@@ -38,8 +38,15 @@ behaviour testable on its own.
 
 ## Assessment runtime (`runtime/`)
 
-`records.ts` keeps an append-only traffic ledger (secret headers redacted,
-bodies bounded) and write-once evidence snapshots with a SHA-256 hash that
+`records.ts` keeps a traffic ledger (secret headers redacted,
+bodies bounded) that grows append-only but can be subtracted from: deleting a
+host removes its exchanges from the ring *and* rewrites the JSONL mirror, because
+the mirror is a superset — it keeps the rows the ring dropped, so rebuilding it
+from memory would turn a full audit trail into a partial one. The host match is
+exact rather than the substring `list` uses, since "example.com" is a substring
+of "notexample.com" and a delete cannot be undone. A delete that cannot rewrite
+the mirror does not delete at all, which is the recoverable direction to fail in.
+It also keeps write-once evidence snapshots with a SHA-256 hash that
 `verify()` recomputes. The hash is not the whole check: `evidence_store.ts`
 files each snapshot's canonical text on disk under that same hash, so identical
 evidence is stored once, a body altered after it was written is detected on read

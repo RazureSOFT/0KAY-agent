@@ -316,12 +316,13 @@ export class TrafficLogTool extends Tool {
       'Append-only HTTP exchange ledger, scoped to the session.',
       'action=record stores one request/response pair (secret headers are redacted, bodies are bounded); action=list filters by host/method/status/tag; action=get reads one id; action=search looks through URL and bodies; action=stats counts by status and host.',
       'action=export writes the exchanges for the given hosts to a portable archive; action=import merges one back. Import is additive and idempotent — rows already in the ledger win — and the archive carries a digest that is checked, so an edited or truncated archive is refused rather than half-imported.',
+      'action=delete removes exchanges for the exact hosts given, or the whole ledger when all=true. It is irreversible and the hosts must match exactly — "example.com" does not match "notexample.com". Deleting rewrites the on-disk mirror too, so a deleted exchange does not come back through a later import.',
       'Use it to keep the wire evidence behind a finding without pasting raw traffic into the conversation.',
     ].join(' ');
   }
   get parameters(): Record<string, any> {
     return { type: 'object', required: ['action'], properties: {
-      action: { type: 'string', enum: ['record', 'list', 'get', 'search', 'stats', 'export', 'import'] },
+      action: { type: 'string', enum: ['record', 'list', 'get', 'search', 'stats', 'export', 'import', 'delete'] },
       id: { type: 'string' }, method: { type: 'string' }, url: { type: 'string' },
       requestHeaders: { type: 'object' }, requestBody: { type: 'string' },
       status: { type: 'integer' }, responseHeaders: { type: 'object' }, responseBody: { type: 'string' },
@@ -329,7 +330,8 @@ export class TrafficLogTool extends Tool {
       host: { type: 'string' }, tag: { type: 'string' }, since: { type: 'number' },
       query: { type: 'string', description: 'search: substring to look for.' },
       limit: { type: 'integer', minimum: 1, maximum: 2000 },
-      hosts: { type: 'array', items: { type: 'string' }, description: 'export: exact hosts to include.' },
+      hosts: { type: 'array', items: { type: 'string' }, description: 'export/delete: exact hosts.' },
+      all: { type: 'boolean', description: 'delete: remove the entire ledger. Say so explicitly; there is no undo.' },
       dir: { type: 'string', description: 'export/import: the archive directory; defaults to the data dir under traffic-archives.' },
     }};
   }
@@ -365,6 +367,15 @@ export class TrafficLogTool extends Tool {
             // won, and the caller has to know the archive did not land whole.
             ? { ...result, warning: `${result.conflicted} archived exchange(s) share an id with a different exchange already in the ledger; those were kept as they are` }
             : result);
+        }
+        case 'delete': {
+          // No default target. A delete that quietly means "the whole ledger"
+          // when the caller forgot an argument is the one mistake here that
+          // cannot be walked back, so the caller has to have said which.
+          const hosts = Array.isArray(args.hosts) ? args.hosts.map(String) : [];
+          if (args.all === true) return success({ removed: state.traffic.deleteAll(), all: true });
+          if (!hosts.length) return failure('delete needs hosts, or all=true for the whole ledger');
+          return success({ removed: state.traffic.deleteHosts(hosts), hosts });
         }
         default: return failure(`unknown action: ${args.action}`);
       }

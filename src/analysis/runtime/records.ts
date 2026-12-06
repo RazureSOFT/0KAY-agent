@@ -251,6 +251,84 @@ export class TrafficStore {
     }
     return { total: this.rows.length, byStatus, byHost, oldest: this.rows.length ? this.rows[0].at : null };
   }
+
+  /**
+   * Delete every exchange for an exact host. Returns how many left the ledger.
+   *
+   * Exact, not substring. `list` matches a host with `includes`, which is right
+   * for a filter a person reads and wrong for a deletion: "example.com" is a
+   * substring of "notexample.com", so a substring delete removes a host nobody
+   * named and cannot be undone.
+   *
+   * The mirror is rewritten before memory is touched. If the rewrite fails the
+   * ledger still holds the rows, which is the recoverable direction to fail in —
+   * the other order would report a deletion that the file disagrees with.
+   */
+  deleteHosts(hosts: string[]): number {
+    const targets = new Set(
+      (hosts || []).map((host) => String(host || '').trim().toLowerCase()).filter(Boolean),
+    );
+    if (!targets.size) throw new Error('delete needs at least one host');
+    const gone = (row: any) => targets.has(String(row?.host || '').toLowerCase());
+    this.rewriteMirror((row) => !gone(row));
+    const before = this.rows.length;
+    this.rows = this.rows.filter((row) => !gone(row));
+    return before - this.rows.length;
+  }
+
+  /** Delete the whole ledger. The caller has to have said so explicitly. */
+  deleteAll(): number {
+    const removed = this.rows.length;
+    this.rewriteMirror(() => false);
+    this.rows = [];
+    this.seq = 0;
+    return removed;
+  }
+
+  /**
+   * Rewrite the append-only mirror so it agrees with the ledger.
+   *
+   * It cannot be rebuilt from `this.rows`. The mirror holds every exchange ever
+   * recorded, while the ring dropped all but the newest `max` — so writing the
+   * file from memory would turn a full audit trail into a partial one and call
+   * that a deletion. The file is filtered instead, which removes exactly the
+   * target and nothing else.
+   *
+   * A line that does not parse is kept: it is not the caller's target, and a
+   * damaged record is still the only record of whatever it was.
+   */
+  private rewriteMirror(keep: (row: any) => boolean): void {
+    const file = this.options.file;
+    if (!file) return;
+    let existing = '';
+    try {
+      existing = readFileSync(file, 'utf8');
+    } catch {
+      // No mirror yet: nothing to subtract from.
+      return;
+    }
+    const kept: string[] = [];
+    for (const line of existing.split('\n')) {
+      if (!line.trim()) continue;
+      let row: any;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        kept.push(line);
+        continue;
+      }
+      if (keep(row)) kept.push(line);
+    }
+    const tmp = `${file}.rewrite-${process.pid}`;
+    mkdirSync(dirname(file), { recursive: true });
+    try {
+      writeFileSync(tmp, kept.length ? `${kept.join('\n')}\n` : '', 'utf8');
+      renameSync(tmp, file);
+    } catch (error) {
+      try { unlinkSync(tmp); } catch { }
+      throw error;
+    }
+  }
 }
 
 export interface EvidenceInput {
