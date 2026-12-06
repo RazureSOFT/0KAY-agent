@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
+import * as https from 'node:https';
 import * as net from 'node:net';
+import * as tls from 'node:tls';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { once } from 'node:events';
 import { TrafficStore, EvidenceStore } from './records.js';
 import { RecordingProxy } from './proxy.js';
+import { CertificateAuthority } from './ca.js';
 import { LlmPool } from './llm.js';
 import { resetRuntime, interceptFor, setNotifyTransport } from '../../tools/packages/runtime.js';
 import { McpHttpServer } from '../../tools/mcp_server.js';
@@ -70,7 +73,10 @@ test('a CONNECT tunnel is recorded without claiming to inspect it', async () => 
   await new Promise<void>((resolve) => echo.listen(0, '127.0.0.1', () => resolve()));
   const echoPort = (echo.address() as net.AddressInfo).port;
   const store = new TrafficStore();
-  const proxy = new RecordingProxy({ store });
+  // Interception is on by default, so the opaque path has to be asked for. It
+  // is still the path taken whenever no CA can be minted, and it still has to
+  // say so rather than imply the traffic was read.
+  const proxy = new RecordingProxy({ store, interceptHttps: false });
   const { port } = await proxy.start();
 
   const socket = net.connect(port, '127.0.0.1');
@@ -90,6 +96,86 @@ test('a CONNECT tunnel is recorded without claiming to inspect it', async () => 
   socket.destroy();
   await proxy.stop();
   await new Promise<void>((resolve) => echo.close(() => resolve()));
+});
+
+/**
+ * The other half of the CONNECT story: when a CA can be minted, the tunnel is
+ * terminated and what is inside it is read.
+ *
+ * This is the test that would have caught interception silently doing nothing —
+ * the ledger entry alone would look identical, because a tunnel is recorded
+ * either way. Only the decrypted request proves the difference, so the
+ * assertions are on the request inside the tunnel, not on the tunnel.
+ */
+test('HTTPS inside a CONNECT tunnel is decrypted and recorded', async (t) => {
+  const caDir = await fs.mkdtemp(path.join(os.tmpdir(), '0kay-ca-'));
+  const authority = new CertificateAuthority(caDir);
+  const bundle = await authority.ensure();
+  if (!bundle) {
+    // No openssl: the feature is off and says why, which is the designed
+    // degradation. Nothing to assert about decryption.
+    t.skip(`openssl unavailable: ${authority.reason}`);
+    return;
+  }
+  const leaf = await authority.leafFor('127.0.0.1');
+  assert.ok(leaf, 'a leaf should be issued for the host');
+
+  const target = https.createServer({ key: leaf!.key, cert: leaf!.cert }, (req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(`secret:${req.url}`);
+  });
+  await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', () => resolve()));
+  const targetPort = (target.address() as net.AddressInfo).port;
+
+  const store = new TrafficStore();
+  // The target's certificate is signed by this run's own CA, which the process
+  // does not otherwise trust — the same wall an internal PKI presents, and the
+  // reason `upstreamCa` exists. Verification stays on.
+  const proxy = new RecordingProxy({ store, caDir, upstreamCa: bundle.certPath });
+  const { port } = await proxy.start();
+  try {
+    assert.equal(proxy.interceptionGap(), null, proxy.interceptionGap() || '');
+    assert.ok(proxy.caCertPath(), 'the client needs a CA to trust');
+
+    const caPem = await fs.readFile(bundle.certPath, 'utf8');
+    const body = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.once('connect', () => {
+        socket.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`);
+        socket.once('data', (handshake) => {
+          assert.match(String(handshake), /200 Connection Established/);
+          const secure = tls.connect({ socket, servername: '127.0.0.1', ca: caPem });
+          secure.once('error', reject);
+          secure.once('secureConnect', () => {
+            secure.write(`GET /inside HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nConnection: close\r\n\r\n`);
+          });
+          let raw = '';
+          secure.on('data', (chunk) => { raw += chunk; });
+          secure.on('end', () => resolve(raw));
+        });
+      });
+      socket.once('error', reject);
+    });
+    assert.match(body, /secret:\/inside/, 'the decrypted response should come back');
+
+    // The request inside the tunnel is its own row: that is what makes an HTTPS
+    // exchange comparable with an HTTP one downstream.
+    const rows = store.list({ limit: 20 });
+    const inside = rows.find((row) => String(row.url).includes('/inside'));
+    assert.ok(inside, `no row for the request inside the tunnel: ${JSON.stringify(rows.map((r) => r.url))}`);
+    assert.equal(inside!.method, 'GET');
+    assert.equal(inside!.status, 200);
+    assert.match(String(inside!.responseBody), /secret:\/inside/);
+    assert.ok(inside!.tags?.includes('https'), 'the row should be marked as decrypted HTTPS');
+
+    const tunnel = rows.find((row) => row.method === 'CONNECT');
+    assert.ok(tunnel, 'the tunnel itself is still recorded');
+    assert.ok(tunnel!.tags?.includes('mitm'));
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((resolve) => target.close(() => resolve()));
+    await fs.rm(caDir, { recursive: true, force: true });
+  }
 });
 
 test('an interception rule decides before the request leaves', async () => {

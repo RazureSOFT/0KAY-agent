@@ -48,7 +48,19 @@ export interface ToolsStageDeps {
   record(message: Message): void;
   taskId: string;
   sessionId: string;
-  supervisor: { recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void };
+  supervisor: {
+    recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void;
+    /**
+     * Asked after each batch whether the model is stuck.
+     *
+     * Optional because the stage is tested with a stub that only records, and
+     * because a supervisor that cannot tell is not an error — the loop simply
+     * goes on. What it returns is the text of a `user` message; see
+     * `nudgeIfStuck` for why it goes in as a user turn rather than a tool
+     * result.
+     */
+    checkpoint?(): { tool: string; count: number; level: 1 | 2; directive: string } | null;
+  };
   /** Folds a desktop screenshot into the next user message and strips the base64. */
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult;
   /** Reports the result on the event bus. */
@@ -74,6 +86,22 @@ export interface ToolsStageDeps {
 }
 
 const RULE_GATE_LIMIT = 3;
+
+/**
+ * Tell the model it is stuck, while it still has turns left.
+ *
+ * The message goes in as a `user` turn rather than as a tool result because it
+ * is not a tool's output — nothing was called, and a `tool` message needs a
+ * call id that does not exist. The same shape is already used for a reviewer
+ * refusal and for policy-added intents, so a model reading the transcript sees
+ * it in a place it is used to being told something.
+ */
+export function nudgeIfStuck(deps: { record(message: Message): void; supervisor: ToolsStageDeps['supervisor'] }): boolean {
+  const signal = deps.supervisor.checkpoint?.();
+  if (!signal) return false;
+  deps.record({ role: 'user', content: signal.directive });
+  return true;
+}
 
 /**
  * Fold one batch of tool results into the transcript.
@@ -152,5 +180,6 @@ export async function executeTools(
   // the tool messages: a provider that rejects image parts on a `tool` role
   // would otherwise reject the whole turn.
   if (desktopImages.length) deps.record({ role: 'user', content: '', parts: desktopImages });
+  nudgeIfStuck(deps);
   return outcome;
 }

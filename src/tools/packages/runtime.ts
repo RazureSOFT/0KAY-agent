@@ -108,6 +108,52 @@ export function recordExchange(context: ToolContext, input: Parameters<TrafficSt
   return getState(context).traffic.record(input);
 }
 
+/**
+ * Proxy variables for a child process, or `null` when no proxy is recording.
+ *
+ * Gated on the proxy actually running rather than on the feature being enabled:
+ * an `HTTP_PROXY` pointing at a closed port turns every command that touches the
+ * network into a timeout, which reads as a broken tool rather than as a
+ * recording decision. The caller merges this into the child's environment; it
+ * never replaces it, because `PATH` and the user's own exports still matter.
+ *
+ * Both spellings are set. `curl` and `wget` read the upper-case ones, most
+ * Python and Node clients read the lower-case ones, and `ALL_PROXY` is what a
+ * socks5 client looks for — setting only one of the three silently records part
+ * of the traffic and leaves the rest looking like it never happened.
+ */
+export function proxyEnvFor(context: ToolContext): Record<string, string> | null {
+  const proxy = getState(context).proxy;
+  if (!proxy) return null;
+  const status = proxy.status();
+  if (!status.running || !status.port) return null;
+  const address = `http://${status.host}:${status.port}`;
+  const env: Record<string, string> = {
+    HTTP_PROXY: address, HTTPS_PROXY: address,
+    http_proxy: address, https_proxy: address,
+    ALL_PROXY: address, all_proxy: address,
+    // Node 24+ honours these in the built-in fetch/http client; without it a
+    // Node script the model writes goes direct and never reaches the ledger.
+    NODE_USE_ENV_PROXY: '1',
+    // Set so a client that asks "am I behind a proxy" does not have to guess.
+    OKAY_RECORDING_PROXY: address,
+  };
+  const ca = proxy.caCertPath();
+  if (ca) {
+    // Every runtime spells this differently and none of them share a variable.
+    // Setting them all is what makes one CA file work for curl, Python, git and
+    // Node without the model having to be told which client it is driving.
+    Object.assign(env, {
+      SSL_CERT_FILE: ca,
+      CURL_CA_BUNDLE: ca,
+      REQUESTS_CA_BUNDLE: ca,
+      GIT_SSL_CAINFO: ca,
+      NODE_EXTRA_CA_CERTS: ca,
+    });
+  }
+  return env;
+}
+
 async function withTrafficMirror(context: ToolContext): Promise<RuntimeState> {
   const state = getState(context);
   if (state.trafficFile) return state;
@@ -472,14 +518,17 @@ export class TrafficProxyTool extends Tool {
   get description(): string {
     return [
       'A loopback recording proxy: point a client at it and its exchanges land in the traffic ledger, with an evidence snapshot for each.',
-      'action=start binds 127.0.0.1 (random port unless given); action=status reports the port and counters; action=stop closes it and its tunnels.',
-      'Plain HTTP is recorded in full. HTTPS arrives as a CONNECT tunnel: the tunnel is recorded as one entry, and the entry says the encrypted contents were not inspected.',
+      'action=start binds 127.0.0.1 (random port unless given); action=status reports the port, counters and the CA path; action=stop closes it and its tunnels.',
+      'HTTPS is terminated and decrypted when a certificate authority could be created, and the decrypted request/response bodies are recorded individually. status.httpsIntercepted says which case you are in; when it is false the tunnel is recorded as one opaque entry that says the contents were not inspected.',
+      'A client must trust status.caCert to have its HTTPS read. Shell commands started while the proxy runs inherit the proxy and CA variables automatically.',
     ].join(' ');
   }
   get parameters(): Record<string, any> {
     return { type: 'object', required: ['action'], properties: {
       action: { type: 'string', enum: ['start', 'stop', 'status'] },
       port: { type: 'integer', minimum: 1, maximum: 65535 },
+      upstreamCa: { type: 'string', description: 'PEM bundle to trust when connecting to the server being recorded, for an internal PKI or a self-signed target. Verification stays on.' },
+      allowInsecureUpstream: { type: 'boolean', description: 'Accept any certificate from the server being recorded. Only when the target certificate is simply wrong; it also hides a real interception, so the ledger stops being able to tell the two apart.' },
     }};
   }
   async execute(args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
@@ -488,14 +537,27 @@ export class TrafficProxyTool extends Tool {
       switch (args.action) {
         case 'start': {
           if (state.proxy) return success({ ...state.proxy.status(), note: 'already running' });
+          // The CA lives with the agent's own data, not in the workspace: it is a
+          // credential, and a workspace is the one directory a task is invited to
+          // write into.
+          let caDir: string | undefined;
+          try { caDir = path.join(await ensureDataDir('proxy-ca')); } catch { caDir = undefined; }
           const proxy = new RecordingProxy({
             store: state.traffic,
             evidence: state.evidence,
             port: args.port != null ? Number(args.port) : 0,
+            ...(caDir ? { caDir } : {}),
+            ...(typeof args.upstreamCa === 'string' && args.upstreamCa ? { upstreamCa: args.upstreamCa } : {}),
+            ...(args.allowInsecureUpstream === true ? { allowInsecureUpstream: true } : {}),
           });
           const address = await proxy.start();
           state.proxy = proxy;
-          return success({ ...proxy.status(), ...address, note: 'configure this as the HTTP proxy of the client you want to record' });
+          return success({
+            ...proxy.status(), ...address,
+            note: proxy.status().httpsIntercepted
+              ? 'configure this as the HTTP proxy of the client you want to record; HTTPS is decrypted, so point the client at caCert as well'
+              : `configure this as the HTTP proxy of the client you want to record; HTTPS stays opaque — ${proxy.interceptionGap() || 'no certificate authority'}`,
+          });
         }
         case 'status': return success(state.proxy ? state.proxy.status() : { running: false });
         case 'stop': {

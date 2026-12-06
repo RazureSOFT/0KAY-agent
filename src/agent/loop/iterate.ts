@@ -28,7 +28,7 @@
 import type { Message, MessagePart, ToolCall } from '../../provider/mocr.js'
 import type { ToolResult } from '../../tools/types.js'
 import { streamAssistant, type StreamedTurn, type StreamUsage } from './stream.js'
-import { executeTools } from './tools.js'
+import { executeTools, nudgeIfStuck } from './tools.js'
 import type { LoopBus } from './events.js'
 
 /** What the loop should do after one iteration. */
@@ -73,7 +73,10 @@ export interface IterateDeps {
   runTool(call: ToolCall): Promise<ToolResult>
   /** Appends one message to the transcript and the session log. */
   record(message: Message): void
-  supervisor: { recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void }
+  supervisor: {
+    recordToolCall(name: string, args: string, ok: boolean, rewrite?: { rawOutput: string; by: string }): void
+    checkpoint?(): { tool: string; count: number; level: 1 | 2; directive: string } | null
+  }
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult
   emitToolEvent(name: string, rawArgs: string, result: ToolResult, at: number): void
   gateFinish(output: string, supervisor: any): { blocked: boolean; message: string }
@@ -209,6 +212,9 @@ export async function iterateStep(deps: IterateDeps): Promise<IterateOutcome> {
   const desktopImages: MessagePart[] = []
   deps.record({ role: 'tool', toolCallId: callId, content: JSON.stringify(deps.desktopResult(toolCall.name, toolResult, desktopImages)) })
   if (desktopImages.length) deps.record({ role: 'user', content: '', parts: desktopImages })
+  // The prose path bypasses `executeTools`, so it asks the same question here
+  // rather than losing the warning on models that do not use the native channel.
+  nudgeIfStuck(deps)
 
   if (!(toolResult.success && toolCall.name === 'finish')) {
     // A prose tool call that is not a finish has not answered anything yet.

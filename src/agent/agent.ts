@@ -35,7 +35,7 @@ import { taskRoute } from './direct/task.js';
 import { systemRoute } from './direct/system.js';
 import { extensionsRoute } from './direct/extensions.js';
 import { workspaceAdmin } from './direct/workspace_admin.js';
-import { baseSystemPrompt, EVOLVE_BLOCK } from './system_prompt.js';
+import { baseSystemPrompt, EVOLVE_BLOCK, RECON_BLOCK } from './system_prompt.js';
 import { extractPptText, findSoffice, getOemLabel, runSofficeSerialized, runTerminalCommand } from './direct/terminal.js';
 import { envCount, formatTodoList, jsonObjectCandidates, reportUsage, serializeFileMutation, serializeToolArgs } from './helpers.js';
 export { formatTodoList };
@@ -58,7 +58,7 @@ import { WorkspaceRegistry, type Workspace } from '../workspace/registry.js';
 import { allowTaskRoot, allowedWorkspaceRoots, isPathAllowed } from '../workspace/paths.js';
 import { assertReadable, filterListing } from '../workspace/secrets.js';
 import { SandboxPolicy, parseSandboxMode } from '../sandbox/policy.js';
-import { TOOL_GROUPS, ALWAYS_LOADED, groupOf, isAlwaysLoaded } from '../tools/groups.js';
+import { TOOL_GROUPS, ALWAYS_LOADED, ASSESSMENT_GROUPS, looksLikeAssessment, groupOf, isAlwaysLoaded } from '../tools/groups.js';
 import { ReconGraph, FileGraphStore } from '../analysis/recon/graph.js';
 import { AssessmentManager } from '../analysis/recon/tasks.js';
 import { shellChoice } from '../tools/shell_choice.js';
@@ -1136,6 +1136,14 @@ export class Agent {
       logged = context;
       prompt = context.prompt;
       const { signal, sessionId } = context;
+      // An assessment task gets the graph tools from its first turn rather than
+      // discovering them. The recon set is ~2.8k tokens of schema, too much to
+      // carry on a task that says "rename this variable", so it is not in
+      // `ALWAYS_LOADED` — but the moment a task *is* an assessment, the model
+      // should already be able to read the graph instead of spending a turn
+      // loading it. A false negative is therefore cheap: calling a tool by name
+      // loads its group on the way through, so the worst case is one round trip.
+      this.seedGroups(taskId, context.prompt);
       const gateMode = (process.env.OKAY_EVIDENCE_GATE || '').trim().toLowerCase();
       const runtimeDirectives = runtimeBlocks(gateMode, options);
       // One supervisor per task: it watches the tool trace to decide whether the
@@ -1220,6 +1228,10 @@ export class Agent {
         forget: () => {
           this.ungatedTasks.delete(taskId);
           this.taskGates.delete(taskId);
+          // The loaded-group set is per task and only read while the task runs.
+          // Leaving it behind would keep one Set alive for every task this
+          // process ever handled.
+          this.taskGroups.delete(taskId);
         },
         closeSteering: () => steering.close(taskId),
         reportDropped: (dropped) => {
@@ -1616,6 +1628,20 @@ export class Agent {
     return groups
   }
 
+  /**
+   * Groups a task starts with, decided from the prompt before the first turn.
+   *
+   * Kept separate from the call site so the decision is testable without
+   * running a task: what matters is that the graph tools are visible on turn
+   * one for an assessment and invisible for a rename, and both of those are
+   * answered by asking `toolVisible` afterwards.
+   */
+  private seedGroups(taskId: string, prompt: string): string[] {
+    if (!looksLikeAssessment(prompt)) return [];
+    const loaded = ASSESSMENT_GROUPS.filter((group) => this.loadGroup(taskId, group));
+    return loaded;
+  }
+
   private loadGroup(taskId: string, group: string): boolean {
     // A group a plugin declared is not in the static catalogue, but the model can
     // still be told to load it — refusing here would make the deferred index
@@ -1795,14 +1821,20 @@ export class Agent {
   }
 
   private getSystemPrompt(taskPrompt?: string, cwd = process.cwd(), forceSkill = '', minimal = false, taskId = ''): string {
+    const visible = this.tools.listTools(this.toolVisible(taskId));
     return baseSystemPrompt({
       cwd,
-      toolDescriptions: this.compactToolBlock(this.tools.listTools(this.toolVisible(taskId))),
+      toolDescriptions: this.compactToolBlock(visible),
       deferred: this.deferredIndex(taskId),
       skillBlock: this.settings.enable_skills
         ? '\n\n' + this.skills.contextBlock(taskPrompt || '', forceSkill)
         : '',
       evolveBlock: this.settings.self_evolve_enabled ? EVOLVE_BLOCK : '',
+      // Only when the tools it names are actually callable. A coding turn that
+      // cannot see `graph_overview` should not be told to start there, and the
+      // paragraph would otherwise be paid for on every request. Minimal mode
+      // drops it for the same reason it drops the checklist: no room to spend.
+      reconBlock: !minimal && visible.some((tool) => tool.name === 'graph_overview') ? RECON_BLOCK : '',
       minimal,
     });
   }

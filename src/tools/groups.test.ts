@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { TOOL_GROUPS, ALWAYS_LOADED, groupOf, isAlwaysLoaded, groupsFor, knownTools } from './groups.js'
+import { TOOL_GROUPS, ALWAYS_LOADED, ASSESSMENT_GROUPS, looksLikeAssessment, groupOf, isAlwaysLoaded, groupsFor, knownTools } from './groups.js'
 import { createDefaultRegistry } from './tools.js'
 
 // The index is what lets the prompt stay small. If a tool is registered but
@@ -52,4 +52,48 @@ test('groupsFor maps tool names to the groups they need', () => {
   assert.deepEqual(groupsFor(['pentest', 'diagram']), ['analysis'])
   assert.deepEqual(groupsFor(['pentest', 'read', 'document']).sort(), ['analysis', 'core', 'docs'])
   assert.deepEqual(groupsFor(['not-a-tool']), [])
+})
+
+// The recon toolset is too large to carry on every request, so it is loaded per
+// task instead. That only works if the detection is right about the obvious
+// cases and quiet on ordinary coding work — the whole point is that a rename
+// task does not pay 2.8k tokens for a graph it will never touch.
+
+test('an assessment request is recognised in both languages', () => {
+  for (const prompt of [
+    '对 example.com 做一次渗透测试，先收集子域',
+    '看看这个目标的攻击面，有没有未授权访问',
+    '帮我做信息收集，把资产整理成图',
+    'run a recon on the target and enumerate subdomains',
+    'check this host for CVE-2024-3094 and try an exploit',
+    'is this endpoint vulnerable to SSRF or SQLi?',
+  ]) {
+    assert.equal(looksLikeAssessment(prompt), true, `missed: ${prompt}`)
+  }
+})
+
+test('ordinary coding work does not look like an assessment', () => {
+  for (const prompt of [
+    '把 src/utils.ts 里的 formatDate 改个名字',
+    '这个测试为什么挂了？帮我修一下',
+    'rename this variable and re-run the suite',
+    'add a dark mode toggle to the settings page',
+    '',
+  ]) {
+    assert.equal(looksLikeAssessment(prompt), false, `false positive: ${prompt}`)
+  }
+})
+
+test('the assessment groups are the ones an assessment actually needs', () => {
+  // Loading these early is the difference between the graph workflow starting
+  // on turn one and starting whenever the model gets around to it.
+  assert.deepEqual(ASSESSMENT_GROUPS, ['reconOps', 'assessmentRuntime'])
+  for (const group of ASSESSMENT_GROUPS) {
+    assert.ok(TOOL_GROUPS[group], `${group} is not in the catalogue`)
+    assert.equal(ALWAYS_LOADED.includes(group), false, `${group} should be per task, not always loaded`)
+  }
+  // And the graph tools really are in there — a group that names nothing would
+  // load silently and change nothing.
+  assert.ok(TOOL_GROUPS.reconOps.tools.includes('graph_overview'))
+  assert.ok(TOOL_GROUPS.reconOps.tools.includes('record_fact'))
 })

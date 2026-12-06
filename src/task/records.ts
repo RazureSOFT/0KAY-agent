@@ -19,6 +19,17 @@ function redactRecord(value: any, depth = 0): any {
 
 export class TaskRecorder {
   private file = path.join(process.env.AGENT_DATA_DIR || './data/agent', 'task-outbox.json');
+  /**
+   * Suffix for this recorder's temporary file.
+   *
+   * A fixed `.tmp` name is a collision waiting to happen: two processes writing
+   * the same data dir — the agent and a test run, or two agents on one machine —
+   * both write `task-outbox.json.tmp` and then both rename it, and whichever
+   * renames second finds the file already gone. The rename target is still
+   * shared, which is fine (last writer wins, no error); the staging file must
+   * not be.
+   */
+  private readonly staging = `${process.pid}-${randomUUID().slice(0, 8)}`;
   private chain: Promise<void> = Promise.resolve();
   private pending: any[] | null = null;
   async record(event?: any): Promise<void> {
@@ -55,8 +66,9 @@ export class TaskRecorder {
   }
   private async save() {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
-    await fs.writeFile(`${this.file}.tmp`, JSON.stringify(this.pending), 'utf8');
-    await fs.rename(`${this.file}.tmp`, this.file);
+    const temporary = `${this.file}.${this.staging}.tmp`;
+    await fs.writeFile(temporary, JSON.stringify(this.pending), 'utf8');
+    await fs.rename(temporary, this.file);
   }
   async run<T>(kind: string, prompt: string, parentId: string, sessionId: string, operation: () => Promise<T>, taskId?: string, args?: string): Promise<T> {
     const event = { task_id: taskId || `agent-${kind}:${randomUUID()}`, caller_id: 'agent', kind, prompt, args: args || '', parent_id: parentId, session_id: sessionId, state: 'running' };

@@ -4,7 +4,7 @@ import { TrafficStore, EvidenceStore, redactHeaders, boundedBody, snapshotHash }
 import { RuleSet, Notifier, matchesRule, searchableText } from './policy.js';
 import { LlmPool, SideQuestionBus } from './llm.js';
 import { enrichAsset, buildReport } from './report.js';
-import { resetRuntime, RUNTIME_TOOLS } from '../../tools/packages/runtime.js';
+import { resetRuntime, RUNTIME_TOOLS, proxyEnvFor } from '../../tools/packages/runtime.js';
 import { createDefaultRegistry } from '../../tools/tools.js';
 import type { ToolContext } from '../../tools/types.js';
 
@@ -254,5 +254,36 @@ test('the runtime tools are registered and work together end to end', async () =
 
   const check = await registry.get('intercept_rule')!.execute({ action: 'check', method: 'GET', url: 'https://a.test/' }, context);
   assert.equal(check.data.verdict, 'prompt', 'an empty rule set must not silently allow');
+  resetRuntime();
+});
+
+/**
+ * The recording proxy's environment, and the two facts it must not conflate.
+ *
+ * A child process gets the proxy variables only while a proxy is running. The
+ * failure mode this pins is the tempting simplification — "always export
+ * HTTP_PROXY so nothing is ever missed" — which points every command at a closed
+ * port and turns the network off, which reads as a broken tool rather than as a
+ * recording decision.
+ */
+test('proxy environment is injected only while a proxy is recording', async () => {
+  resetRuntime();
+  const context = ctx({ sessionId: 'env-session' });
+  const proxyTool = RUNTIME_TOOLS.find((tool) => tool.name === 'traffic_proxy')!;
+
+  assert.equal(proxyEnvFor(context), null, 'no proxy, no variables');
+
+  const started = await proxyTool.execute({ action: 'start' }, context);
+  assert.equal(started.success, true, started.error);
+  const env = proxyEnvFor(context);
+  assert.ok(env, 'a running proxy must export its address');
+  assert.match(String(env!.HTTP_PROXY), /^http:\/\/127\.0\.0\.1:\d+$/);
+  // Every spelling a client might read, or part of the traffic is silently direct.
+  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy']) {
+    assert.equal(env![key], env!.HTTP_PROXY, `${key} must agree with HTTP_PROXY`);
+  }
+
+  await proxyTool.execute({ action: 'stop' }, context);
+  assert.equal(proxyEnvFor(context), null, 'stopping the proxy must retract the variables');
   resetRuntime();
 });

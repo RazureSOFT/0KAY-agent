@@ -84,3 +84,8 @@ nul
 # (razureink-osint-report.md) is itself ignored above, so it would be a script
 # that reads a file the repository does not have.
 /scripts/make_evidence_diagram.py
+
+# A recording-proxy CA minted by a run started from this directory. The private
+# key must never be committed; the default location is the agent data dir, and
+# this is here so an older or hand-configured run cannot leak one in.
+/.proxy-ca/

@@ -10,7 +10,7 @@ import { AssessmentsTool } from './packages/assess.js';
 import { RetestTool } from './packages/retest.js';
 import { SessionTool } from './packages/session.js';
 import { RECON_OPS_TOOLS } from './packages/recon_ops.js';
-import { RUNTIME_TOOLS } from './packages/runtime.js';
+import { RUNTIME_TOOLS, proxyEnvFor } from './packages/runtime.js';
 import { PaperSearchTool, ApiDocSearchTool, PackageSearchTool } from './packages/web-search.js';
 import { CompressContextTool, DecompressContextTool, SearchContextTool, AcpStatusTool } from './packages/context.js';
 import { ProgressTool } from './progress.js';
@@ -452,7 +452,13 @@ export class ShellTool extends Tool {
         const result = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
           // chcp is a cmd.exe builtin; bash already speaks UTF-8.
           const command = shell.kind === 'cmd' ? `chcp 65001 >nul & ${request.command}` : request.command;
-          const options = { cwd, maxBuffer: 10 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...(shell.kind === 'bash' ? { MSYS_NO_PATHCONV: '1' } : {}) } };
+          // The recording proxy, when one is up for this session. Injected here
+          // rather than left to the model: a command that reaches the network
+          // without passing through it leaves no evidence, and evidence is the
+          // only thing that separates "I tested this" from "I believe this".
+          // `null` when nothing is recording, so an ordinary shell is unaffected.
+          const proxyEnv = proxyEnvFor(context);
+          const options = { cwd, maxBuffer: 10 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...(shell.kind === 'bash' ? { MSYS_NO_PATHCONV: '1' } : {}), ...(proxyEnv || {}) } };
           const onDone = (error: any, stdout: string, stderr: string) => {
             clearTimeout(timer);
             context.signal?.removeEventListener('abort', cancel);

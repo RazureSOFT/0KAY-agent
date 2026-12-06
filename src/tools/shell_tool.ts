@@ -8,6 +8,7 @@
 import { Tool, type ToolContext, type ToolResult } from './types.js'
 import { success, failure } from './helpers.js'
 import { ShellSession } from './shell_session.js'
+import { proxyEnvFor } from './packages/runtime.js'
 
 const sessions = new Map<string, ShellSession>()
 
@@ -88,7 +89,7 @@ export class ShellSessionTool extends Tool {
     if (!target || !target.alive) {
       if (target) sessions.delete(key)
       try {
-        target = new ShellSession(context.cwd)
+        target = new ShellSession(context.cwd, proxyEnvFor(context) || undefined)
       } catch (error) {
         return failure(error)
       }

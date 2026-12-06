@@ -40,13 +40,17 @@ export class ShellSession {
   readonly startedAt = Date.now()
   closed = false
 
-  constructor(cwd: string) {
+  constructor(cwd: string, env?: Record<string, string>) {
     const isWindows = process.platform === 'win32'
+    // Merged, never replaced: `PATH` and the user's own exports still matter.
+    // The proxy variables arrive here so a long-lived session records its traffic
+    // exactly like a one-shot command does.
+    const childEnv = env ? { ...process.env, ...env } : process.env
     // Piped stdin makes PowerShell read commands line by line, which is exactly
     // the semantics this session relies on.
     this.child = isWindows
-      ? spawn('powershell', ['-NoLogo', '-NoProfile', '-NonInteractive'], { cwd, windowsHide: true })
-      : spawn('bash', ['--norc', '--noprofile'], { cwd })
+      ? spawn('powershell', ['-NoLogo', '-NoProfile', '-NonInteractive'], { cwd, windowsHide: true, env: childEnv })
+      : spawn('bash', ['--norc', '--noprofile'], { cwd, env: childEnv })
     this.child.stdout.setEncoding('utf8')
     this.child.stderr.setEncoding('utf8')
     this.child.stdout.on('data', (chunk: string) => this.onData(chunk))

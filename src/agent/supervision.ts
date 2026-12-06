@@ -32,6 +32,23 @@ export interface DeliveryReport {
   repeats: number;
 }
 
+/**
+ * A mid-run warning that the model is stuck.
+ *
+ * Reported while the loop is still running, because the failure it describes is
+ * expensive in a way a post-hoc verdict is not: ten failed attempts burn ten
+ * round trips and leave the transcript full of noise the model then has to read
+ * past. `level` exists so the second warning can be blunt where the first was
+ * polite — a model that ignored the first one is not going to act on a repeat
+ * of it.
+ */
+export interface StuckSignal {
+  tool: string;
+  count: number;
+  level: 1 | 2;
+  directive: string;
+}
+
 const MUTATING_TOOLS = new Set([
   'write', 'edit', 'apply_patch', 'patch', 'document', 'slides', 'office',
 ]);
@@ -101,9 +118,16 @@ function evidenceLabel(name: string, args: Record<string, any>): string | null {
 export class DeliverySupervisor {
   private trace: ToolTraceEntry[] = [];
   private readonly repeatThreshold: number;
+  private readonly stuckThreshold: number;
+  /** Tool name -> the failure count a nudge was already issued at. */
+  private nudged = new Map<string, number>();
 
-  constructor(options: { repeatThreshold?: number } = {}) {
+  constructor(options: { repeatThreshold?: number; stuckThreshold?: number } = {}) {
     this.repeatThreshold = Math.max(2, options.repeatThreshold ?? DEFAULT_REPEAT_THRESHOLD);
+    // One more than the repeat threshold: the fingerprint rule catches "the
+    // exact same call, again", which the model can talk itself out of by
+    // rewording. This catches the rewording.
+    this.stuckThreshold = Math.max(3, options.stuckThreshold ?? this.repeatThreshold + 1);
   }
 
   recordToolCall(name: string, rawArgs: string | Record<string, any>, success: boolean, rewrite?: { rawOutput: string; by: string }): void {
@@ -139,6 +163,47 @@ export class DeliverySupervisor {
 
   private mutationCount(): number {
     return this.trace.filter((entry) => MUTATING_TOOLS.has(entry.name)).length;
+  }
+
+  /**
+   * The trailing run of failures of one tool.
+   *
+   * "Same tool, consecutively" rather than "same arguments" is the whole point:
+   * a model that is working runs a failing command and then does something
+   * different — reads the error, edits the file, searches for the flag. A model
+   * that is stuck runs the same tool again with the arguments reworded, which
+   * changes the fingerprint and leaves the behaviour identical. Nothing else
+   * between the failures is what makes the run a loop instead of debugging.
+   */
+  private failingRun(): { tool: string; count: number } | null {
+    const last = this.trace[this.trace.length - 1];
+    if (!last || last.success) return null;
+    let count = 0;
+    for (let index = this.trace.length - 1; index >= 0; index--) {
+      const entry = this.trace[index];
+      if (entry.success || entry.name !== last.name) break;
+      count += 1;
+    }
+    return { tool: last.name, count };
+  }
+
+  /**
+   * Ask, after a batch of tool results, whether the model needs telling.
+   *
+   * Returns null most of the time and must stay that way: a warning that fires
+   * on ordinary debugging is worse than no warning, because the model will
+   * spend a turn answering it instead of working.
+   */
+  checkpoint(): StuckSignal | null {
+    const run = this.failingRun();
+    if (!run || run.count < this.stuckThreshold) return null;
+    const previous = this.nudged.get(run.tool) ?? 0;
+    // Said at this depth already. The second warning waits for two more
+    // failures rather than one, so a model that is recovering is not nagged.
+    if (previous && run.count - previous < 2) return null;
+    this.nudged.set(run.tool, run.count);
+    const level: 1 | 2 = previous ? 2 : 1;
+    return { tool: run.tool, count: run.count, level, directive: stuckDirective(run.tool, run.count, level) };
   }
 
   private evidenceKinds(): string[] {
@@ -179,7 +244,31 @@ export class DeliverySupervisor {
 
   reset(): void {
     this.trace = [];
+    this.nudged.clear();
   }
+}
+
+/**
+ * What to say to a model that keeps failing at the same tool.
+ *
+ * Both levels name the tool and the count, because a model reading its own
+ * transcript sees the failed calls but not the pattern — that is exactly the
+ * judgement it is failing to make. Neither level claims to know *why* it is
+ * failing; guessing at the cause would be a second wrong answer on top of the
+ * first.
+ */
+function stuckDirective(tool: string, count: number, level: 1 | 2): string {
+  if (level === 1) {
+    return [
+      `Runtime note: \`${tool}\` has failed ${count} times in a row with no other action in between.`,
+      'Do not retry it a fifth time with different wording. Read the error you already have, check the environment it ran in (shell, working directory, path, permissions), or get the same information with a different tool.',
+      'If none of that is available, state what is blocking you and stop.',
+    ].join(' ');
+  }
+  return [
+    `Runtime note (second warning): \`${tool}\` has now failed ${count} times in a row.`,
+    'Stop calling it. Either reach the goal by another route, or end the turn with the blocker stated plainly — a guess presented as a result is worse than "this failed and here is why".',
+  ].join(' ');
 }
 
 export function supervisionDirective(): string {

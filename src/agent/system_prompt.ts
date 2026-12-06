@@ -29,11 +29,19 @@ export interface SystemPromptInput {
   skillBlock: string;
   /** Self-iteration block including its own leading blank lines, or `''`. */
   evolveBlock: string;
+  /**
+   * How to work an assessment, or `''` when the recon tools are not visible.
+   *
+   * A block rather than a fixed paragraph because it names tools: a task that
+   * cannot call `graph_overview` should not be told to start there, and the
+   * instruction would cost tokens on every coding turn to no purpose.
+   */
+  reconBlock: string;
   minimal: boolean;
 }
 
 export function baseSystemPrompt(input: SystemPromptInput): string {
-  const { cwd, toolDescriptions, deferred, skillBlock, evolveBlock, minimal } = input;
+  const { cwd, toolDescriptions, deferred, skillBlock, evolveBlock, reconBlock, minimal } = input;
   const shell = shellChoice().describe();
   const tools = `${toolDescriptions}${deferred}`;
 
@@ -65,7 +73,7 @@ For multi-step work, first call todowrite with a short checklist and keep exactl
 Progress: call the progress tool when you start, after each meaningful step, and once at the end — percent (0-100, honest), a one-line note about the current action, and a phase. Set 100 only when everything asked for is done and verified; the user sees this as a progress bar.
 A tool/program error can be the correct diagnostic result — report it honestly instead of forcing success.
 Verification: back every factual claim with evidence you retrieved (tool result, file path, URL, DOI); label anything unverified. Never invent citations, URLs, DOIs, versions, figures, quotes or API signatures; prefer primary sources.
-
+${reconBlock}
 Available tools:
 ${tools}
 ${skillBlock}${evolveBlock}
@@ -77,6 +85,23 @@ Continue until the task is complete, then return a concise plain-text final answ
 
 Deliverables: when the turn produced or modified files, call report_artifacts once (every deliverable, absolute path + one-line description) immediately before your final answer, so the UI can show the user a clickable list. Only list files that actually exist on disk; skip the call entirely when the turn produced nothing.`;
 }
+
+/**
+ * How to work an assessment, injected only when the recon tools are visible.
+ *
+ * Every line here exists because leaving it out produced a specific failure:
+ * results reported in chat that the next step could not see, the same probe run
+ * three times because nobody recorded that it had already failed, and findings
+ * claimed from a version match rather than from something that was triggered.
+ * The order is the order of use — read, write back, then steer.
+ */
+export const RECON_BLOCK = `
+Assessment work (the recon tools are loaded):
+- Read the graph before acting. graph_overview lists goals, open intents and what is already established; list_facts and list_findings answer "what is known" and "what is confirmed"; node_detail expands one node. Re-probing something a fact already records wastes the step and pollutes the graph.
+- Write back as you go, not at the end. record_fact for a conclusion — including a negative one, because "this path is closed" is what stops the next step repeating it. insert_assets for an asset itself (subdomain, service, endpoint, credential), never for a conclusion about it. report_finding only for something you actually triggered and can show a request/response for; a version match or a patch diff is a fact, not a finding.
+- Steer when the shape of the work changes. add_intent for a new direction, set_goals when the objective itself changed, set_constraints for a boundary that must hold ("this port only", "no brute force"). A constraint outranks the intent it was attached to: check it before each probe, not after.
+- deep_scan runs the planner/worker loop for a target and returns when the goals are proven or the budget is spent. Reach for it when the ask is "explore this surface"; use the individual tools when you need one specific answer.
+`;
 
 /**
  * The self-iteration block, or `''` when the feature is off.

@@ -69,3 +69,66 @@ test('directive carries the runtime delivery gate belief', () => {
   assert.ok(d.includes('Delivery rules'));
   assert.ok(d.includes('evidence'));
 });
+
+// The fingerprint rule above only catches a call repeated byte for byte. The
+// failure that motivated this was a model that kept trying to list a directory
+// and kept failing — ten attempts, each worded differently, so every
+// fingerprint was unique and the gate stayed quiet until the end.
+
+test('doom-loop: the same tool failing repeatedly trips a mid-run warning', () => {
+  const s = new DeliverySupervisor();
+  const commands = ['dir /b /s', 'dir /s', 'ls -R', 'find . -type f', 'Get-ChildItem -Recurse'];
+  let signal = null;
+  for (const command of commands) {
+    s.recordToolCall('bash', { command }, false);
+    signal = s.checkpoint() || signal;
+  }
+  assert.ok(signal, 'a run of differently-worded failures should have been noticed');
+  assert.equal(signal!.tool, 'bash');
+  assert.equal(signal!.level, 1);
+  assert.ok(signal!.directive.includes('bash'));
+  assert.ok(signal!.directive.includes(String(signal!.count)));
+});
+
+test('doom-loop: a warning is not repeated at the same depth', () => {
+  const s = new DeliverySupervisor();
+  for (let i = 0; i < 4; i++) s.recordToolCall('bash', { command: `attempt ${i}` }, false);
+  assert.ok(s.checkpoint(), 'the fourth consecutive failure should warn');
+  assert.equal(s.checkpoint(), null, 'asking twice at the same count must stay quiet');
+  // The model ignored it and failed once more: still too early for the second
+  // warning, which waits for two more failures so a recovering model is not
+  // nagged.
+  s.recordToolCall('bash', { command: 'attempt 5' }, false);
+  assert.equal(s.checkpoint(), null);
+  s.recordToolCall('bash', { command: 'attempt 6' }, false);
+  const second = s.checkpoint();
+  assert.ok(second, 'six failures should escalate');
+  assert.equal(second!.level, 2);
+});
+
+test('a model that is debugging is not accused of looping', () => {
+  const s = new DeliverySupervisor();
+  // Failure, then a different action, repeatedly: this is work, not a loop. The
+  // run is broken by every success and by every different tool.
+  for (let i = 0; i < 5; i++) {
+    s.recordToolCall('bash', { command: `pytest -k case${i}` }, false);
+    s.recordToolCall('edit', { path: 'src/a.py', oldString: `x${i}`, newString: `y${i}` }, true);
+  }
+  assert.equal(s.checkpoint(), null);
+});
+
+test('a success clears the run', () => {
+  const s = new DeliverySupervisor();
+  for (let i = 0; i < 4; i++) s.recordToolCall('bash', { command: `try ${i}` }, false);
+  s.recordToolCall('bash', { command: 'ls' }, true);
+  assert.equal(s.checkpoint(), null, 'the run ended, so nothing is stuck');
+});
+
+test('reset clears the nudge bookkeeping too', () => {
+  const s = new DeliverySupervisor();
+  for (let i = 0; i < 4; i++) s.recordToolCall('bash', { command: `try ${i}` }, false);
+  assert.ok(s.checkpoint());
+  s.reset();
+  for (let i = 0; i < 4; i++) s.recordToolCall('bash', { command: `again ${i}` }, false);
+  assert.equal(s.checkpoint()!.level, 1, 'a new task starts at the polite level');
+});

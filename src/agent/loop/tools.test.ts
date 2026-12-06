@@ -152,3 +152,29 @@ test('a tool that fails still gets its result recorded and reported', async () =
   assert.deepEqual(d.events, ['bash']);
   assert.match(String(d.history[0].content), /nope/);
 });
+
+// The supervisor's own rule is tested in `supervision.test.ts`. What is tested
+// here is that the loop actually asks it — a rule nothing calls is a comment.
+
+test('a stuck supervisor gets one user turn to say so', async () => {
+  const d = deps({
+    supervisor: {
+      recordToolCall: () => {},
+      checkpoint: () => ({ tool: 'bash', count: 4, level: 1, directive: 'STUCK-NUDGE' }),
+    } as any,
+  });
+  await executeTools([call('a')], settled({ success: false, data: null, error: 'nope' }), d, 0);
+
+  assert.equal(d.history.length, 2, 'the tool result and the nudge');
+  assert.equal(d.history[0].role, 'tool');
+  assert.equal(d.history[1].role, 'user');
+  assert.equal(d.history[1].content, 'STUCK-NUDGE');
+});
+
+test('a supervisor with nothing to say adds no message', async () => {
+  const d = deps({
+    supervisor: { recordToolCall: () => {}, checkpoint: () => null } as any,
+  });
+  await executeTools([call('a')], settled(ok()), d, 0);
+  assert.equal(d.history.length, 1);
+});

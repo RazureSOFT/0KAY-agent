@@ -120,3 +120,31 @@ export function isAlwaysLoaded(tool: string): boolean {
   const group = BY_TOOL.get(tool)
   return !group || ALWAYS_LOADED.includes(group)
 }
+
+/**
+ * The groups an assessment needs from its first step.
+ *
+ * Not in `ALWAYS_LOADED`: the recon toolset costs about 2.8k tokens of schema on
+ * every request, which is most of the core set again. Paying that on a task that
+ * says "rename this variable" is the wrong trade, so these are loaded per task
+ * by `looksLikeAssessment` instead. A model that needs them on a task the test
+ * missed can still call any of them by name — the call path loads the group on
+ * the way through — so a false negative costs a round trip, not the capability.
+ */
+export const ASSESSMENT_GROUPS = ['reconOps', 'assessmentRuntime']
+
+/**
+ * Does this request look like a security assessment?
+ *
+ * A keyword test, not a classifier. The two errors are not symmetrical and
+ * neither is fatal: a false positive spends tokens on one task, a false negative
+ * means the graph workflow does not start until the model loads the group itself.
+ * The test therefore only has to be right about the obvious cases, and it is
+ * deliberately generous about the words people actually type.
+ */
+export function looksLikeAssessment(text: string): boolean {
+  const value = String(text || '').toLowerCase().trim()
+  if (!value) return false
+  if (/(渗透|漏洞|资产|子域|信息收集|攻击面|授权测试|扫描目标|打点|提权)/.test(value)) return true
+  return /\b(pentest|penetration|recon|reconnaissance|vulnerab|exploit|subdomain|attack surface|osint|cve-\d+|xss|sqli|ssrf|rce)\b/.test(value)
+}
