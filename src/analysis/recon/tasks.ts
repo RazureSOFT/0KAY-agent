@@ -46,6 +46,15 @@ export interface AssessmentSpec {
   permissionMode?: 'normal' | 'full_access'
   objective: string
   targets: string[]
+  /**
+   * Tasks this one continues from.
+   *
+   * Read-only: their facts and findings become visible through `graph_overview`,
+   * their open intents do not. Ids that do not exist are dropped at creation
+   * rather than failing the call — a stale reference is a reason to lose the
+   * inheritance, not a reason to refuse the work.
+   */
+  sources?: string[]
   /** Refuse to prove goals until this percent of the scope is tested. */
   coverage?: number
   rounds?: number
@@ -167,6 +176,14 @@ export interface AssessmentState {
   createdAt: string
   endedAt?: string
   goalIds: string[]
+  /**
+   * Tasks this one inherits from, as a read-only blackboard.
+   *
+   * A continuation — a retest, a deeper pass, a second look after a fix — is the
+   * normal shape of assessment work. Recording the lineage is what lets the new
+   * task start from what the old one established instead of re-probing it.
+   */
+  sources?: string[]
   goalTexts: Array<{ id: string; text: string }>
   constraints: string[]
   /**
@@ -227,6 +244,30 @@ export interface ReconRunContext {
   traces: TraceStore
   constraints?: string[]
   objective?: string
+  /**
+   * Read-only views of the tasks this one inherits from, for `graph_overview`.
+   *
+   * A continuation is the normal case — "retest this", "go deeper on what the
+   * last run found" — and without this a follow-up starts from zero and re-probes
+   * what is already established. One level only: a source's own sources are not
+   * followed, or a chain of tasks becomes a context that grows with the history
+   * rather than with the work.
+   */
+  related?: () => Promise<RelatedTaskView[]>
+}
+
+/** What a task shows a task that inherits from it. Never its open intents. */
+export interface RelatedTaskView {
+  id: string
+  objective: string
+  status: AssessmentStatus
+  goals: { met: number; total: number }
+  counts: { facts: number; findings: number; assets: number }
+  /** The last few facts, so the inheritor starts from conclusions rather than names. */
+  recentFacts: Array<{ id: string; text: string }>
+  findings: Array<{ id: string; text: string }>
+  /** How much was left undone. A number, not the intents: they are not claimable here. */
+  openIntents: number
 }
 
 interface RunHandles {
@@ -240,6 +281,15 @@ const MAX_RUNNING_PER_SESSION = 1
 const MAX_RUNNING_TOTAL = 4
 const MAX_ACTIVITY = 600
 const MAX_SESSIONS = 400
+/** How many source tasks one task may read, and how much of each. */
+const MAX_RELATED_TASKS = 4
+const RELATED_FACTS = 10
+const RELATED_FINDINGS = 10
+
+function clip(text: string, limit: number): string {
+  const value = String(text || '')
+  return value.length > limit ? `${value.slice(0, limit)}…` : value
+}
 
 export class AssessmentManager {
   private states = new Map<string, AssessmentState>()
@@ -441,6 +491,16 @@ export class AssessmentManager {
       permissionMode,
       objective,
       targets,
+      // Resolved here, once: a source id that does not exist is dropped now so
+      // every later read can assume the list is real, and a task cannot inherit
+      // from itself.
+      ...(() => {
+        const sources = (Array.isArray(spec.sources) ? spec.sources : [])
+          .map(String)
+          .filter((id) => id && id !== taskId && this.states.has(id))
+          .slice(0, MAX_RELATED_TASKS)
+        return sources.length ? { sources } : {}
+      })(),
       coverageArg: spec.coverage != null ? Number(spec.coverage) : undefined,
       rounds: Math.max(1, Number(spec.rounds) || 12),
       intents: Math.max(1, Number(spec.intents) || 24),
@@ -503,6 +563,7 @@ export class AssessmentManager {
       traces,
       constraints: loop.constraints,
       objective: state.objective,
+      related: () => this.relatedViews(state),
     })
     this.pauseRequested.delete(state.id)
     this.cancelRequested.delete(state.id)
@@ -703,6 +764,51 @@ export class AssessmentManager {
   /** The live run context for a session, if an assessment (or a registered deep_scan) is running. */
   activeFor(sessionId: string): ReconRunContext | undefined {
     return this.activeBySession.get(sessionId)
+  }
+
+  /**
+   * What this task may read from the tasks it inherits from.
+   *
+   * Deliberately narrow. A source contributes its conclusions (facts, findings),
+   * what it was trying to do, and how much it left undone as a *count*. Its open
+   * intents are not passed on: an intent is work claimed from a frontier, and a
+   * frontier belongs to the run that owns it. Handing them over would let two
+   * runs claim the same direction, and would make this task's plan look like it
+   * had already decided things it has not.
+   *
+   * A source in the same session is skipped, because the session shares one
+   * graph — everything it knows is already in the local view, and repeating it
+   * would be the same information twice under a different heading.
+   */
+  private async relatedViews(state: AssessmentState): Promise<RelatedTaskView[]> {
+    const ids = (state.sources || []).filter((id) => id && id !== state.id)
+    const views: RelatedTaskView[] = []
+    for (const id of ids.slice(0, MAX_RELATED_TASKS)) {
+      const source = this.states.get(id)
+      if (!source || source.sessionId === state.sessionId) continue
+      try {
+        const graph = await this.graphFor(source.sessionId)
+        const snapshot = graph.toJSON()
+        const facts = snapshot.nodes.filter((node) => node.kind === 'fact' && node.status !== 'origin')
+        const findings = snapshot.nodes.filter((node) => node.kind === 'finding')
+        const goals = snapshot.nodes.filter((node) => node.kind === 'goal')
+        views.push({
+          id: source.id,
+          objective: source.objective,
+          status: source.status,
+          goals: { met: goals.filter((goal) => goal.status === 'met').length, total: goals.length },
+          counts: { facts: facts.length, findings: findings.length, assets: snapshot.assets.length },
+          recentFacts: facts.slice(-RELATED_FACTS).map((node) => ({ id: node.id, text: clip(node.text, 400) })),
+          findings: findings.slice(-RELATED_FINDINGS).map((node) => ({ id: node.id, text: clip(node.text, 400) })),
+          openIntents: snapshot.nodes.filter((node) => node.kind === 'intent' && (node.status === 'open' || node.status === 'paused')).length,
+        })
+      } catch {
+        // A source whose graph cannot be read contributes nothing rather than
+        // failing the overview: the local task is still workable without it.
+        continue
+      }
+    }
+    return views
   }
 
   /** deep_scan registers its own run so its workers get the same tool surface. */

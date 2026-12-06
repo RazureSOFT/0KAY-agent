@@ -316,3 +316,67 @@ test('list spans sessions when asked, so the tasks tab cannot lose a task', asyn
   assert.equal(all.length, 2)
   assert.deepEqual(new Set(all.map((row) => row.id)), new Set([first.id, second.id]))
 })
+
+// A continuation is the normal shape of assessment work — a retest, a deeper
+// pass, a second look after a fix — and a follow-up that starts from zero
+// re-probes what the previous run already established. What it inherits is the
+// conclusions. What it must not inherit is the frontier: an intent is work
+// claimed from a queue that belongs to the run that owns it.
+
+test('a continuation inherits conclusions, not its source frontier', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'assess-source-'))
+  const graphs = new Map<string, ReconGraph>()
+  const graphFor = async (sessionId: string) => {
+    if (!graphs.has(sessionId)) graphs.set(sessionId, new ReconGraph())
+    return graphs.get(sessionId)!
+  }
+  const manager = new AssessmentManager(graphFor, dir)
+
+  const source = await manager.create({ objective: 'find one hole', targets: ['example.com'] }, 'session-src',
+    fakeRuntime({
+      planner: [INTENTS('probe the login')],
+      worker: '{"facts":[{"text":"login accepts POST"}],"findings":[{"text":"auth bypass with empty password"}]}',
+    }))
+  await waitFor(async () => (await manager.get(source.id)).state.status !== 'running')
+
+  // The child inherits from the source and runs in its own session.
+  const child = await manager.create(
+    { objective: 'retest the login', targets: ['example.com'], sources: [source.id] },
+    'session-dst',
+    fakeRuntime({ planner: [], worker: '{"facts":[]}' }),
+  )
+  await waitFor(async () => (await manager.get(child.id)).state.status !== 'running')
+
+  const views = await manager['relatedViews'](child)
+  assert.equal(views.length, 1)
+  const view = views[0]
+  assert.equal(view.id, source.id)
+  assert.equal(view.objective, 'find one hole')
+  assert.equal(view.counts.findings, 1)
+  assert.ok(view.counts.facts >= 1)
+  assert.ok(view.findings.some((finding) => /empty password/.test(finding.text)))
+  assert.ok(view.recentFacts.some((fact) => /accepts POST/.test(fact.text)))
+  // The source had an intent; the child sees how many were left, and no more.
+  assert.equal(typeof view.openIntents, 'number')
+  assert.equal((view as any).intents, undefined, 'an inherited view carries no claimable work')
+
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('a source in the same session is not repeated, and a stale id is dropped', async () => {
+  const graph = new ReconGraph()
+  const manager = managerFor(graph)
+  const runtime = fakeRuntime({ planner: [], worker: '{"facts":[]}' })
+  const first = await manager.create({ objective: 'first', targets: ['a.example'] }, 'session-same', runtime)
+  await waitFor(async () => (await manager.get(first.id)).state.status !== 'running')
+
+  const second = await manager.create(
+    { objective: 'second', targets: ['a.example'], sources: [first.id, 'as_does_not_exist'] },
+    'session-same', runtime,
+  )
+  // Same session means one shared graph: everything the first task knows is
+  // already in the local view, so inheriting it would show the same rows twice.
+  assert.deepEqual(await manager['relatedViews'](second), [])
+  // And the id that does not exist was dropped at creation, not at read time.
+  assert.deepEqual(second.sources, [first.id])
+})

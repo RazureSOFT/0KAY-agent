@@ -4,6 +4,7 @@ import { success, failure } from '../helpers.js'
 import { enricherFor, recordObservations } from './runtime.js'
 import type { ProbeJob } from '../../analysis/runtime/enrich.js'
 import type { ReconGraph, Asset } from '../../analysis/recon/graph.js'
+import type { RelatedTaskView } from '../../analysis/recon/tasks.js'
 import type { TraceStore } from '../../analysis/recon/traces.js'
 
 // The recon tool surface: stable names, argument shapes and model-facing
@@ -27,6 +28,8 @@ export interface ReconRun {
   /** The task's live constraints array — mutating it steers the planner. */
   constraints?: string[]
   objective?: string
+  /** Read-only views of the tasks this one inherits from, when it has any. */
+  related?: () => Promise<RelatedTaskView[]>
 }
 
 function run(context: ToolContext): ReconRun | null {
@@ -468,12 +471,20 @@ export class AddTaskScopeTool extends Tool {
 /** graph_overview — ported from agent/tools.go graphOverviewData() semantics. */
 export class GraphOverviewTool extends Tool {
   get name(): string { return 'graph_overview'; }
-  get description(): string { return '一次性读取完整探索态势（goals、open/running 意图、facts、coverage、traces）——规划者的态势输入就是它，无需再调别的读工具。' }
+  get description(): string {
+    return '一次性读取完整探索态势（goals、open/running 意图、facts、coverage、traces）——规划者的态势输入就是它，无需再调别的读工具。' +
+      '任务继承自别的任务时，related_tasks 里是那些任务的只读结论（目标、事实、漏洞、未完成方向数）；它们的意图不会被列进来，也不能在这里领取。'
+  }
   get parameters(): Record<string, any> { return { type: 'object', properties: {} } }
   async execute(_args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
     const reconRun = run(context)
     if (!reconRun) return failure('reconRun run context unavailable')
-    return success(reconRun.graph.overview())
+    const overview = reconRun.graph.overview()
+    // The inherited view is fetched here rather than folded into `overview()`:
+    // it comes from other sessions' graphs and may have to be read from disk, and
+    // the graph itself should not know how to load another graph.
+    const related = reconRun.related ? await reconRun.related() : []
+    return success(related.length ? { ...overview, related_tasks: related } : overview)
   }
 }
 

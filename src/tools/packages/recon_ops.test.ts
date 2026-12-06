@@ -100,6 +100,40 @@ test('a failed probe is recorded on the asset, so unknown is not untested', asyn
   assert.match(String(probed.attrs?.error), /ECONNREFUSED/)
 })
 
+test('graph_overview shows what an inherited task established', async () => {
+  const graph = new ReconGraph()
+  const base = contextWith(graph) as any
+  const context = {
+    ...base,
+    reconRun: {
+      ...base.reconRun,
+      related: async () => [{
+        id: 'as_prev', objective: 'find one hole', status: 'done',
+        goals: { met: 1, total: 1 }, counts: { facts: 2, findings: 1, assets: 3 },
+        recentFacts: [{ id: 'f1', text: 'login accepts POST' }],
+        findings: [{ id: 'd1', text: 'auth bypass' }],
+        openIntents: 2,
+      }],
+    },
+  } as ToolContext
+
+  const result = await new GraphOverviewTool().execute({}, context)
+  const related = (result.data as any).related_tasks
+  assert.equal(related.length, 1)
+  assert.equal(related[0].id, 'as_prev')
+  assert.equal(related[0].counts.findings, 1)
+  // A count of what was left undone, never the intents themselves: they are not
+  // claimable from this task's frontier.
+  assert.equal(related[0].openIntents, 2)
+  assert.equal(related[0].intents, undefined)
+})
+
+test('graph_overview has no related key when there is nothing to inherit', async () => {
+  const graph = new ReconGraph()
+  const result = await new GraphOverviewTool().execute({}, contextWith(graph))
+  assert.equal((result.data as any).related_tasks, undefined)
+})
+
 test('add_intent anchors to existing facts only, batch mode included', async () => {
   const graph = new ReconGraph()
   const fact = graph.addNode({ kind: 'fact', text: 'login accepts POST', assets: ['api.example.com'] })
