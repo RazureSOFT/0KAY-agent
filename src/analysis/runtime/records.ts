@@ -8,8 +8,9 @@
  * snapshot stops being editable once it is written.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { BlobRef, EvidenceBlobStore, GcResult } from './evidence_store.js';
 
 /** Header names whose value must never reach a log or a report. */
 const SECRET_HEADERS = new Set([
@@ -271,6 +272,8 @@ export interface EvidenceRecord {
   note: string;
   snapshot: { request: unknown; response: unknown };
   hash: string;
+  /** Where the durable copy lives, when this store was given a blob directory. */
+  blob?: BlobRef;
 }
 
 /** Stable stringify: key order must not change the hash of the same snapshot. */
@@ -286,6 +289,17 @@ export function snapshotHash(snapshot: unknown): string {
 }
 
 /**
+ * The canonical text a snapshot hashes to.
+ *
+ * Exported so the durable copy is written as *exactly* the bytes the hash
+ * describes. Hashing one serialisation and storing another is how a stored body
+ * ends up not matching its own name.
+ */
+export function canonicalSnapshot(snapshot: unknown): string {
+  return stable(snapshot);
+}
+
+/**
  * Evidence is write-once. `save` returns the existing record for a repeated
  * id rather than overwriting it, and `verify` recomputes the hash so a later
  * edit to the snapshot is visible instead of silently accepted.
@@ -293,7 +307,67 @@ export function snapshotHash(snapshot: unknown): string {
 export class EvidenceStore {
   private rows = new Map<string, EvidenceRecord>();
   private seq = 0;
-  constructor(private readonly now: () => number = Date.now) {}
+  /**
+   * `blobs` is optional so a test or a one-off caller can use the store without
+   * touching the disk. When it is present, every saved snapshot also gets a
+   * durable body, and `verify` checks that body rather than only the copy in
+   * memory — the in-memory check cannot notice a file that changed underneath it.
+   *
+   * `indexPath` is what makes the bodies outlive the process. Without it the
+   * bytes would still be on disk but nothing would remember which finding they
+   * belong to, so a later GC would correctly treat them as orphans and delete
+   * them. Durable bytes with a volatile index is not durability.
+   */
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly blobs?: EvidenceBlobStore,
+    private readonly indexPath?: string,
+  ) {
+    if (this.indexPath) this.load();
+  }
+
+  private load(): void {
+    if (!this.indexPath) return;
+    let raw: string;
+    try {
+      raw = readFileSync(this.indexPath, 'utf8');
+    } catch {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // Unreadable is not the same as absent, and the next save would overwrite
+      // it. Move it aside first so the history is recoverable by hand.
+      try { renameSync(this.indexPath, `${this.indexPath}.corrupt-${this.now()}`) } catch { }
+      return;
+    }
+    if (!Array.isArray(parsed)) return;
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const row = entry as EvidenceRecord;
+      if (typeof row.id !== 'string' || typeof row.hash !== 'string') continue;
+      this.rows.set(row.id, row);
+      const n = Number(/^ev_(\d+)$/.exec(row.id)?.[1] || 0);
+      if (Number.isFinite(n) && n > this.seq) this.seq = n;
+    }
+  }
+
+  private persist(): void {
+    if (!this.indexPath) return;
+    const dir = dirname(this.indexPath);
+    const tmp = `${this.indexPath}.tmp-${this.now()}`;
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(tmp, JSON.stringify([...this.rows.values()]), 'utf8');
+      // Rename so a reader sees the old index or the new one, never a partial
+      // write — the same reason a body is staged before it is filed.
+      renameSync(tmp, this.indexPath);
+    } catch {
+      try { unlinkSync(tmp) } catch { }
+    }
+  }
 
   save(input: EvidenceInput): EvidenceRecord {
     const snapshot = { request: input.request ?? null, response: input.response ?? null };
@@ -307,7 +381,19 @@ export class EvidenceStore {
       snapshot,
       hash: snapshotHash(snapshot),
     };
+    if (this.blobs) {
+      const ref = this.blobs.put(canonicalSnapshot(snapshot));
+      // The address of the stored body and the hash on the row must be the same
+      // value. If they ever disagree, the row is describing bytes that are not
+      // the ones it points at, and a later verify would be checking the wrong
+      // thing — so this fails here instead.
+      if (ref.hash !== record.hash) {
+        throw new Error(`evidence hash disagreement: row ${record.hash}, body ${ref.hash}`);
+      }
+      record.blob = ref;
+    }
     this.rows.set(record.id, record);
+    this.persist();
     return record;
   }
 
@@ -322,8 +408,28 @@ export class EvidenceStore {
     const row = this.rows.get(id);
     if (!row) return { ok: false, reason: 'evidence not found' };
     const actual = snapshotHash(row.snapshot);
-    return actual === row.hash
-      ? { ok: true, expected: row.hash, actual }
-      : { ok: false, expected: row.hash, actual, reason: 'snapshot was modified after it was recorded' };
+    if (actual !== row.hash) {
+      return { ok: false, expected: row.hash, actual, reason: 'snapshot was modified after it was recorded' };
+    }
+    // Then the copy on disk, which the check above cannot see. A row whose body
+    // is missing or altered is not evidence, whatever the in-memory snapshot says.
+    if (this.blobs && row.blob) {
+      const disk = this.blobs.verify(row.blob);
+      if (!disk.ok) {
+        return { ok: false, expected: row.hash, actual, reason: `stored body is unusable: ${disk.reason}` };
+      }
+    }
+    return { ok: true, expected: row.hash, actual };
+  }
+
+  /** Hashes still referenced by a row, which is what a GC must not delete. */
+  liveHashes(): string[] {
+    return [...this.rows.values()].map((row) => row.hash);
+  }
+
+  /** Collect bodies no row refers to any more. A no-op without a blob directory. */
+  gc(): GcResult {
+    if (!this.blobs) return { removed: 0, bytes: 0, kept: 0 };
+    return this.blobs.gc(this.liveHashes());
   }
 }

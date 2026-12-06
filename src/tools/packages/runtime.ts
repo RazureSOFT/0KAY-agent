@@ -12,6 +12,7 @@ import type { ToolContext, ToolResult, LlmCaller } from '../types.js';
 import { success, failure, egressOrDirect } from '../helpers.js';
 import { ensureDataDir } from '../deps.js';
 import { TrafficStore, EvidenceStore } from '../../analysis/runtime/records.js';
+import { EvidenceBlobStore } from '../../analysis/runtime/evidence_store.js';
 import { exportTraffic, importTraffic } from '../../analysis/runtime/archive.js';
 import type { TrafficExchange } from '../../analysis/runtime/records.js';
 import { RecordingProxy } from '../../analysis/runtime/proxy.js';
@@ -59,13 +60,35 @@ function stateKey(context: ToolContext): string {
   return context.sessionId || context.taskId || 'default';
 }
 
+/**
+ * Where this session's evidence bodies live.
+ *
+ * Under the workspace's own `.0kay-agent/` directory, next to the architecture
+ * map and the code index, so one place holds everything the agent persists. The
+ * key is sanitised because it comes from a session or task id: a separator in it
+ * would move the directory, and `..` would move it further than that.
+ */
+function evidenceDirFor(context: ToolContext): string {
+  const key = stateKey(context).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+$/, 'default');
+  return path.join(context.cwd || process.cwd(), '.0kay-agent', 'evidence', key);
+}
+
 function getState(context: ToolContext): RuntimeState {
   const key = stateKey(context);
   let state = states.get(key);
   if (!state) {
     state = {
       traffic: new TrafficStore(),
-      evidence: new EvidenceStore(),
+      // Evidence is the one part of this state that is written to disk as it is
+      // created: a finding cites it, and a citation that only lives in the
+      // process that made it is gone after a restart or a ledger prune. The index
+      // beside the bodies is what makes the reload know which finding they
+      // belong to — durable bytes with a volatile index is not durability.
+      evidence: new EvidenceStore(
+        Date.now,
+        new EvidenceBlobStore(evidenceDirFor(context)),
+        path.join(evidenceDirFor(context), 'index.json'),
+      ),
       rules: new RuleSet(),
       notices: new Notifier(),
       pool: new LlmPool(),
@@ -354,13 +377,14 @@ export class EvidenceTool extends Tool {
   get description(): string {
     return [
       'Write-once evidence snapshots behind findings.',
-      'action=save stores a request/response snapshot with a SHA-256 hash; action=verify recomputes it and reports tampering; action=list shows snapshots for a finding; action=get reads one.',
+      'action=save stores a request/response snapshot with a SHA-256 hash and keeps a durable copy on disk; action=verify recomputes the hash and re-reads that copy, so a snapshot altered after it was recorded is reported rather than reused; action=list shows snapshots for a finding; action=get reads one; action=gc deletes stored copies that no snapshot refers to any more.',
       'A finding without an attached snapshot is treated as unverified by the report tool.',
+      'The copy on disk is what makes a citation survive a restart and a ledger prune — the ledger is capped, evidence is not.',
     ].join(' ');
   }
   get parameters(): Record<string, any> {
     return { type: 'object', required: ['action'], properties: {
-      action: { type: 'string', enum: ['save', 'get', 'list', 'verify'] },
+      action: { type: 'string', enum: ['save', 'get', 'list', 'verify', 'gc'] },
       id: { type: 'string' }, findingId: { type: 'string' }, kind: { type: 'string' },
       exchangeId: { type: 'string' }, request: {}, response: {}, note: { type: 'string' },
     }};
@@ -379,6 +403,7 @@ export class EvidenceTool extends Tool {
         case 'get': return success(state.evidence.get(String(args.id || '')) || null);
         case 'list': return success(state.evidence.list(args.findingId ? String(args.findingId) : undefined));
         case 'verify': return success(state.evidence.verify(String(args.id || '')));
+        case 'gc': return success(state.evidence.gc());
         default: return failure(`unknown action: ${args.action}`);
       }
     } catch (error) { return failure(error); }

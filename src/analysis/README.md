@@ -40,7 +40,15 @@ behaviour testable on its own.
 
 `records.ts` keeps an append-only traffic ledger (secret headers redacted,
 bodies bounded) and write-once evidence snapshots with a SHA-256 hash that
-`verify()` recomputes. `proxy.ts` is a loopback recording proxy: plain HTTP is
+`verify()` recomputes. The hash is not the whole check: `evidence_store.ts`
+files each snapshot's canonical text on disk under that same hash, so identical
+evidence is stored once, a body altered after it was written is detected on read
+rather than trusted, and a citation survives a restart and a ledger prune — the
+ledger is capped, evidence is not. Bodies are staged and then renamed into place,
+so a reader never sees half of one, and `evidence` `action=gc` removes only
+bodies no snapshot refers to, after a grace period that covers the gap between
+writing a body and recording the row that cites it. `proxy.ts` is a loopback
+recording proxy: plain HTTP is
 forwarded and recorded in full, HTTPS arrives as a CONNECT tunnel that is
 recorded as one entry saying its contents were not inspected. `policy.ts` holds
 interception rules — blocks are checked before allows, an unmatched request
@@ -111,4 +119,7 @@ output says so instead of inventing a signature.
 Every layer has tests that need no model, no network and no installed suite:
 the graphs are pure data, the validator runs against a local HTTP server, the
 runtime state is in memory, and the binary layers run against a synthetic ELF
-with a real symbol table as well as hand-built instruction bytes.
+with a real symbol table as well as hand-built instruction bytes. Evidence is the
+exception to "in memory": its own tests file bodies into a temporary directory
+they create and own, and a tool-level test that saves a snapshot writes under the
+workspace's ignored `.0kay-agent/`.
