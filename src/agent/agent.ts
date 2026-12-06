@@ -10,6 +10,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { stat, readdir, mkdir, readFile, writeFile, mkdtemp, rm } from 'fs/promises';
 import { ApprovalManager } from '../task/approvals.js';
+import { backgroundFromPrompt } from '../task/review.js';
 import { SessionDirectives } from '../task/directives.js';
 import { ContextLedger } from '../context/ledger.js';
 import { inferContextWindow, compactPolicy, cacheProfileFor, decideCompactTier, planCompactionChunks, resolveWindows, type CompactPolicy } from '../context/window.js';
@@ -2176,7 +2177,14 @@ export class Agent {
       readOnlyComputerUse: (name, callArgs) => this.readOnlyComputerUse(name, callArgs),
       approve: async (callArgs) => {
         try {
-          await this.approvals.request(context.taskId, context.sessionId, toolCall.name, callArgs, context.cwd, context.signal);
+          // The approver gets the user's own request alongside the call. Only
+          // the user's, and only at depth 0: below that the prompt was written
+          // by the parent model, and a model that can put words in the approval
+          // dialog can talk its way through it. See `task/review.ts`.
+          await this.approvals.request(
+            context.taskId, context.sessionId, toolCall.name, callArgs, context.cwd, context.signal,
+            backgroundFromPrompt(context.prompt, depth),
+          );
         } catch (error: any) {
           // A refusal caused by the task being cancelled is a cancellation, not
           // an approval that was denied. The signal is what tells them apart.
