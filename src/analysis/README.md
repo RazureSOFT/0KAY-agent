@@ -72,8 +72,11 @@ the ledger. A rule that only answers a query would be a suggestion.
 
 Each of these has a tool in `src/tools/packages/runtime.ts`, registered in the
 default registry. Notices deliver through a webhook (via the egress proxy), a
-file, or a local log; a failed or suppressed delivery is recorded on the notice
-instead of being reported as sent.
+file, a local log, or a chat platform — DingTalk, Feishu, WeCom and Telegram.
+Those four answer 200 for a message they refused, so `channels.ts` reads the
+platform's own verdict out of the body and treats an unparseable reply as a
+failure: "we cannot tell" is not "delivered". A failed or suppressed delivery is
+recorded on the notice instead of being reported as sent.
 
 ## Exposing tools over MCP (`src/tools/mcp_server.ts`)
 

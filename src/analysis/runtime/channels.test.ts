@@ -108,3 +108,62 @@ test('the signature is hmac-sha256 over timestamp and secret', () => {
   assert.match(sign, /^[A-Za-z0-9%]+$/)
   assert.equal(decodeURIComponent(sign).length, 44, 'a base64 SHA-256 digest is 44 characters')
 })
+
+test('wecom gets the group-robot body and is judged by errcode', () => {
+  // Same shape and same verdict field as DingTalk, which is the reason one
+  // reader covers both rather than two nearly-identical ones.
+  const request = buildDelivery('wecom', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k', {
+    level: 'warn', title: 'Port opened', body: '8080 on a.test',
+  })!
+  const body = JSON.parse(request.body)
+  assert.equal(body.msgtype, 'text')
+  assert.equal(body.text.content, 'Port opened\n8080 on a.test')
+
+  assert.deepEqual(parseReply('wecom', 200, '{"errcode":0,"errmsg":"ok"}'), { ok: true })
+  const refused = parseReply('wecom', 200, '{"errcode":93000,"errmsg":"invalid webhook url"}')
+  assert.equal(refused.ok, false)
+  assert.match(refused.error!, /93000/)
+})
+
+test('telegram puts the recipient in the body, because the url names the bot', () => {
+  const request = buildDelivery('telegram', 'https://api.telegram.org/bot123:abc/sendMessage', {
+    level: 'info', title: 'Scan done', body: 'nothing found',
+  }, { to: '-100123456' })!
+  const body = JSON.parse(request.body)
+  assert.equal(body.chat_id, '-100123456')
+  assert.equal(body.text, 'Scan done\nnothing found')
+})
+
+test('telegram without a chat id is refused here, not by telegram', () => {
+  // Telegram's own rejection does not say which field was missing, so the
+  // failure would arrive as a platform error that looks like a bad token.
+  assert.throws(
+    () => buildDelivery('telegram', 'https://api.telegram.org/bot123:abc/sendMessage', { level: 'info', title: 't', body: '' }),
+    /chat id/,
+  )
+})
+
+test('telegram is judged by its body on a 200 and on a 400', () => {
+  assert.deepEqual(parseReply('telegram', 200, '{"ok":true,"result":{}}'), { ok: true })
+
+  // A 200 that says ok:false is not delivered, whatever the status says.
+  const refusedOn200 = parseReply('telegram', 200, '{"ok":false,"description":"chat not found"}')
+  assert.equal(refusedOn200.ok, false)
+  assert.match(refusedOn200.error!, /chat not found/)
+
+  // And a 4xx keeps the platform's own reason instead of only the status.
+  const bad = parseReply('telegram', 400, '{"ok":false,"error_code":400,"description":"Bad Request: message text is empty"}')
+  assert.equal(bad.ok, false)
+  assert.match(bad.error!, /message text is empty/)
+
+  // Unparseable is still not delivered.
+  assert.equal(parseReply('telegram', 200, '<html>').ok, false)
+})
+
+test('both new channels need a url, and log/file still do not', () => {
+  assert.equal(needsUrl('wecom'), true)
+  assert.equal(needsUrl('telegram'), true)
+  assert.equal(needsUrl('log'), false)
+  assert.equal(needsUrl('file'), false)
+  assert.equal(buildDelivery('wecom', '', { level: 'info', title: 't', body: '' }), null)
+})

@@ -480,7 +480,7 @@ export class NotifyTool extends Tool {
     return [
       'Outbound notices with deduplication and a rate limit.',
       'action=send records a notice and delivers it through the configured channel; action=list shows history; action=stats reports delivered/failed/suppressed/filtered; action=filter sets what a channel is willing to accept.',
-      'channel=log records locally only; file appends to the data dir; webhook POSTs the notice as JSON; dingtalk and feishu shape the body those platforms require and read their verdict — both answer 200 for a message they refused, so the reply body decides what "delivered" means.',
+      'channel=log records locally only; file appends to the data dir; webhook POSTs the notice as JSON; dingtalk, feishu and wecom shape the body those platforms require and read their verdict — all three answer 200 for a message they refused, so the reply body decides what "delivered" means. telegram also reads its verdict from the body, and needs `to` for the chat id because its endpoint names the bot, not the recipient.',
       'A channel filter gates on min_level, task_ids, assets and vulnclass keywords. It is applied by the engine, so it holds for every notice on that channel, and a notice it refuses is recorded as filtered rather than sent.',
       'A failed or suppressed delivery is recorded on the notice instead of being reported as sent.',
     ].join(' ');
@@ -489,9 +489,10 @@ export class NotifyTool extends Tool {
     return { type: 'object', required: ['action'], properties: {
       action: { type: 'string', enum: ['send', 'list', 'stats', 'filter'] },
       level: { type: 'string', enum: ['info', 'warn', 'error'] }, title: { type: 'string' },
-      body: { type: 'string' }, channel: { type: 'string', enum: ['log', 'webhook', 'dingtalk', 'feishu', 'file'] },
-      url: { type: 'string', description: 'webhook/dingtalk/feishu: destination URL (goes through the egress proxy).' },
+      body: { type: 'string' }, channel: { type: 'string', enum: ['log', 'webhook', 'dingtalk', 'feishu', 'wecom', 'telegram', 'file'] },
+      url: { type: 'string', description: 'webhook/dingtalk/feishu/wecom/telegram: destination URL (goes through the egress proxy). For wecom that is the group-robot webhook url, key included.' },
       secret: { type: 'string', description: 'dingtalk: the signing secret, when the bot has one.' },
+      to: { type: 'string', description: 'telegram: the chat id to send to.' },
       task_id: { type: 'string', description: 'The task this notice is about, so a channel filter can route it.' },
       vulnclass: { type: 'string', description: 'Vulnerability class, for vulnclass_include / vulnclass_exclude.' },
       assets: { type: 'array', items: { type: 'string' }, description: 'Assets this notice concerns, for asset-scoped channels.' },
@@ -509,7 +510,7 @@ export class NotifyTool extends Tool {
           if (needsUrl(channel)) {
             if (!args.url) return failure(`the ${channel} channel needs a url`);
             deliver = async (notice) => {
-              const request = buildDelivery(channel, String(args.url), notice, { secret: args.secret })
+              const request = buildDelivery(channel, String(args.url), notice, { secret: args.secret, to: args.to })
               if (!request) throw new Error(`the ${channel} channel needs a url`)
               const response = await notifyPost(request.url, request.body);
               // The status is not the answer for a chat platform: it answers 200
