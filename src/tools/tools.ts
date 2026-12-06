@@ -673,7 +673,14 @@ export class SkillTool extends Tool {
     if (typeof args.name !== 'string' || !args.name.trim()) return failure('name is required');
     const skill = this.skills.get(args.name.trim());
     if (!skill) return failure(`skill '${args.name}' not found`);
-    return success({ name: skill.name, description: skill.description, content: skill.content, tags: skill.tags });
+    // A pack ships files, and they are the part that cannot be inferred from the
+    // prose: scripts to run, tables to read. Returning their paths is what makes
+    // the pack usable; without them the agent would reimplement the script from
+    // its description and get a different answer.
+    const payload: Record<string, any> = { name: skill.name, description: skill.description, content: skill.content, tags: skill.tags };
+    if (skill.dir) payload.dir = skill.dir;
+    if (skill.files?.length) payload.files = skill.files;
+    return success(payload);
   }
 }
 

@@ -10,55 +10,142 @@ export interface AgentSkill {
   content: string
   tags: string[]
   source: string
+  /** The H1 the author wrote. Reads better than an identifier, so it is kept for display. */
+  title?: string
+  /** Directory of a skill pack. Absent for a single-file skill. */
+  dir?: string
+  /** Files the pack ships, relative to `dir`, so the agent can read or run them. */
+  files?: string[]
+}
+
+const FRONT_MATTER_KEYS = ['name', 'description', 'tags']
+
+/**
+ * Split a leading `---` block off the top of a skill file.
+ *
+ * Only a block that names at least one recognised key counts as front matter.
+ * A file that merely opens with a horizontal rule would otherwise lose
+ * everything above the next one — which is most of the file.
+ */
+function splitFrontMatter(text: string): { fields: Record<string, string>; body: string } {
+  const lines = text.split(/\r?\n/)
+  if (lines[0]?.trim() !== '---') return { fields: {}, body: text }
+  let close = -1
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim() === '---') {
+      close = i
+      break
+    }
+  }
+  if (close < 0) return { fields: {}, body: text }
+  const fields: Record<string, string> = {}
+  for (const line of lines.slice(1, close)) {
+    const at = line.indexOf(':')
+    if (at <= 0) continue
+    const key = line.slice(0, at).trim().toLowerCase()
+    const value = line.slice(at + 1).trim().replace(/^["']|["']$/g, '')
+    if (key) fields[key] = value
+  }
+  if (!FRONT_MATTER_KEYS.some((key) => fields[key])) return { fields: {}, body: text }
+  return { fields, body: lines.slice(close + 1).join('\n') }
 }
 
 function parseMdSkill(stem: string, text: string): AgentSkill {
-  let name = stem
-  let description = ''
-  let content = text.trim()
-  const lines = text.split(/\r?\n/)
+  const { fields, body } = splitFrontMatter(text)
+  const lines = body.split(/\r?\n/)
   const isMeta = (line: string) => /^tags:\s*/i.test(line.trim())
-  if (lines[0]?.startsWith('# ')) {
-    name = lines[0].slice(2).trim() || stem
-    const para: string[] = []
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i]
-      if (!line.trim()) {
-        if (para.length) break
-        continue
-      }
-      if (line.startsWith('#')) break
-      if (isMeta(line)) continue
-      para.push(line.trim())
-    }
-    description = para.join(' ').trim()
-    if (description) {
-      let bodyStart = lines.length
-      let seenPara = false
-      for (let i = 1; i < lines.length; i++) {
-        if (!lines[i].trim()) {
-          if (seenPara) {
-            bodyStart = i
-            break
-          }
+  const heading = lines.find((line) => line.startsWith('# '))?.slice(2).trim() || ''
+  // Identity is the filename unless the file names itself.
+  //
+  // It used to be the H1 when there was one, which gave six skills names like
+  // "The Picker" and "Animation Audit Playbook" — names that `get()` cannot be
+  // called with, that `remove()` does not address, and that `match()` compares
+  // against a request with `includes()`, where a capitalised sentence never
+  // appears. The filename is the identifier everywhere else, so it is the
+  // identifier here too; the heading is display text.
+  const name = fields.name?.trim() || stem
+  const headingAt = lines.findIndex((line) => line.startsWith('# '))
+  let description = fields.description?.trim() || ''
+  let content = body.trim()
+  if (headingAt >= 0) {
+    if (!description) {
+      const para: string[] = []
+      for (let i = headingAt + 1; i < lines.length; i++) {
+        const line = lines[i]
+        if (!line.trim()) {
+          if (para.length) break
           continue
         }
-        if (lines[i].startsWith('#')) {
+        if (line.startsWith('#')) break
+        if (isMeta(line)) continue
+        para.push(line.trim())
+      }
+      description = para.join(' ').trim()
+    }
+    // The body starts after the description paragraph: `getContent` puts the
+    // name and description back on top, so keeping them here would print them
+    // twice.
+    let bodyStart = lines.length
+    let seenPara = false
+    for (let i = headingAt + 1; i < lines.length; i++) {
+      if (!lines[i].trim()) {
+        if (seenPara) {
           bodyStart = i
           break
         }
-        if (isMeta(lines[i]) && !seenPara) continue
-        seenPara = true
+        continue
       }
-      content = lines.slice(bodyStart).join('\n').trim() || text.trim()
+      if (lines[i].startsWith('#')) {
+        bodyStart = i
+        break
+      }
+      if (isMeta(lines[i]) && !seenPara) continue
+      seenPara = true
     }
+    content = lines.slice(bodyStart).join('\n').trim() || body.trim()
   }
   if (!description) description = `Agent skill: ${name}`
-  const tagsMatch = text.match(/^tags:\s*(.+)$/mi)
-  const tags = tagsMatch
-    ? tagsMatch[1].split(/[,\s]+/).map((t) => t.trim()).filter(Boolean)
-    : []
-  return { name, description, content, tags, source: 'file' }
+  const tags = (fields.tags || '')
+    .split(/[,\s]+/).map((t) => t.trim()).filter(Boolean)
+  return { name, description, content, tags, source: 'file', title: heading || undefined }
+}
+
+const PACK_MANIFEST = 'SKILL.md'
+const PACK_FILE_LIMIT = 200
+
+/**
+ * The files a pack ships, relative to its directory.
+ *
+ * A pack exists because its playbook is not enough to run it: the harvest
+ * scripts and the reference tables are the substance. Returning the paths is
+ * what lets the agent read or execute them instead of reimplementing them from
+ * prose. `node_modules` and dot-directories are skipped, and the list is capped
+ * so a stray dependency tree cannot turn one skill into a thousand entries.
+ */
+function listPackFiles(dir: string): string[] {
+  const out: string[] = []
+  const walk = (current: string, prefix: string) => {
+    if (out.length >= PACK_FILE_LIMIT) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (out.length >= PACK_FILE_LIMIT) return
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        walk(path.join(current, entry.name), rel)
+        continue
+      }
+      if (rel === PACK_MANIFEST) continue
+      out.push(rel)
+    }
+  }
+  walk(dir, '')
+  return out
 }
 
 const BUILTIN: AgentSkill[] = [
@@ -150,11 +237,28 @@ export class SkillRegistry {
       if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return 0
       if (!this.loadedDirs.includes(dir)) this.loadedDirs.push(dir)
       let n = 0
-      for (const file of fs.readdirSync(dir).sort()) {
-        if (!file.toLowerCase().endsWith('.md')) continue
+      const entries = fs.readdirSync(dir, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
         try {
-          const text = fs.readFileSync(path.join(dir, file), 'utf-8')
-          const skill = parseMdSkill(file.replace(/\.md$/i, ''), text)
+          // A directory holding a SKILL.md is a pack: playbook plus the files it
+          // needs. `source: 'pack'` keeps it distinguishable from a single file,
+          // and `dir` is what makes its scripts runnable rather than described.
+          if (entry.isDirectory()) {
+            const packDir = path.join(dir, entry.name)
+            const manifest = path.join(packDir, PACK_MANIFEST)
+            if (!fs.existsSync(manifest)) continue
+            const skill = parseMdSkill(entry.name, fs.readFileSync(manifest, 'utf-8'))
+            skill.dir = packDir
+            skill.files = listPackFiles(packDir)
+            skill.source = 'pack'
+            this.skills.set(skill.name, skill)
+            n++
+            continue
+          }
+          if (!entry.name.toLowerCase().endsWith('.md')) continue
+          const text = fs.readFileSync(path.join(dir, entry.name), 'utf-8')
+          const skill = parseMdSkill(entry.name.replace(/\.md$/i, ''), text)
           this.skills.set(skill.name, skill)
           n++
         } catch {
@@ -196,6 +300,17 @@ export class SkillRegistry {
     if (!skill) return false
     if (skill.source === 'builtin') throw new Error('builtin skills cannot be deleted')
     this.skills.delete(clean)
+    // A pack is a directory, and deleting only `<name>.md` would leave the
+    // scripts behind under a name that no longer resolves. The guard is narrow
+    // on purpose: the directory has to be one this registry loaded and has to be
+    // named after the skill, so a mis-set `dir` cannot delete something else.
+    if (skill.dir) {
+      const packDir = skill.dir
+      const parent = path.dirname(packDir)
+      if (this.loadedDirs.includes(parent) && path.basename(packDir) === clean) {
+        try { fs.rmSync(packDir, { recursive: true, force: true }) } catch { }
+      }
+    }
     const dirs = [dirOverride || this.writableDir(), ...this.loadedDirs]
     for (const dir of dirs) {
       if (!dir) continue
@@ -243,6 +358,13 @@ export class SkillRegistry {
       lines.push('')
       lines.push(`### Skill: ${match.name}`)
       lines.push(match.content.trim())
+      // The playbook is being injected as the instruction, so the files it tells
+      // the agent to run have to arrive with it. Without the paths the agent
+      // would read "run the harvester" and write its own instead.
+      if (match.files?.length && match.dir) {
+        lines.push('')
+        lines.push(`This skill ships files, in ${match.dir}: ${match.files.join(', ')}`)
+      }
       if (forced) lines.push(`Apply this skill to the user's request above.`)
     }
     return lines.join('\n')
