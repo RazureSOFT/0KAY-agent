@@ -19,6 +19,7 @@ import { LlmPool, SideQuestionBus } from '../../analysis/runtime/llm.js';
 import { enrichAsset, buildReport } from '../../analysis/runtime/report.js';
 import { Enricher } from '../../analysis/runtime/enrich.js';
 import { buildDelivery, needsUrl, parseReply, type ChannelKind } from '../../analysis/runtime/channels.js';
+import { describeFilter, type NoticeFilter } from '../../analysis/runtime/filter.js';
 import type { Observation, ReportFinding } from '../../analysis/runtime/report.js';
 import type { InterceptAction, RuleMatch, Notice } from '../../analysis/runtime/policy.js';
 
@@ -401,23 +402,34 @@ export class InterceptRuleTool extends Tool {
   }
 }
 
+/** Every channel's filter, in the shape the tool reports. */
+function filtersOf(state: { notices: Notifier }): Record<string, ReturnType<typeof describeFilter>> {
+  const entries = Object.entries(state.notices.listFilters()) as Array<[string, NoticeFilter]>;
+  return Object.fromEntries(entries.map(([channel, filter]) => [channel, describeFilter(filter)]));
+}
+
 export class NotifyTool extends Tool {
   get name(): string { return 'notify'; }
   get description(): string {
     return [
       'Outbound notices with deduplication and a rate limit.',
-      'action=send records a notice and delivers it through the configured channel; action=list shows history; action=stats reports delivered/failed/suppressed.',
+      'action=send records a notice and delivers it through the configured channel; action=list shows history; action=stats reports delivered/failed/suppressed/filtered; action=filter sets what a channel is willing to accept.',
       'channel=log records locally only; file appends to the data dir; webhook POSTs the notice as JSON; dingtalk and feishu shape the body those platforms require and read their verdict — both answer 200 for a message they refused, so the reply body decides what "delivered" means.',
+      'A channel filter gates on min_level, task_ids, assets and vulnclass keywords. It is applied by the engine, so it holds for every notice on that channel, and a notice it refuses is recorded as filtered rather than sent.',
       'A failed or suppressed delivery is recorded on the notice instead of being reported as sent.',
     ].join(' ');
   }
   get parameters(): Record<string, any> {
     return { type: 'object', required: ['action'], properties: {
-      action: { type: 'string', enum: ['send', 'list', 'stats'] },
+      action: { type: 'string', enum: ['send', 'list', 'stats', 'filter'] },
       level: { type: 'string', enum: ['info', 'warn', 'error'] }, title: { type: 'string' },
       body: { type: 'string' }, channel: { type: 'string', enum: ['log', 'webhook', 'dingtalk', 'feishu', 'file'] },
       url: { type: 'string', description: 'webhook/dingtalk/feishu: destination URL (goes through the egress proxy).' },
       secret: { type: 'string', description: 'dingtalk: the signing secret, when the bot has one.' },
+      task_id: { type: 'string', description: 'The task this notice is about, so a channel filter can route it.' },
+      vulnclass: { type: 'string', description: 'Vulnerability class, for vulnclass_include / vulnclass_exclude.' },
+      assets: { type: 'array', items: { type: 'string' }, description: 'Assets this notice concerns, for asset-scoped channels.' },
+      filter: { type: 'object', description: 'action=filter: {min_level, task_ids, assets, vulnclass_include, vulnclass_exclude}. Omit a field for no constraint; {} clears the filter.' },
     }};
   }
   async execute(args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
@@ -446,11 +458,23 @@ export class NotifyTool extends Tool {
               await appendFile(path.join(dir, 'notices.jsonl'), `${JSON.stringify(notice)}\n`, 'utf8');
             };
           }
-          const notice = await state.notices.send({ level: args.level, title: args.title, body: args.body, channel }, deliver);
+          const notice = await state.notices.send({
+            level: args.level, title: args.title, body: args.body, channel,
+            taskId: args.task_id, vulnclass: args.vulnclass, assets: args.assets,
+          }, deliver);
           return success(notice);
         }
         case 'list': return success(state.notices.list(args.level));
-        case 'stats': return success(state.notices.stats());
+        case 'stats': return success({ ...state.notices.stats(), filters: filtersOf(state) });
+        case 'filter': {
+          const channel = String(args.channel || 'log');
+          // `{}` is the documented way to clear a filter, so an empty object is
+          // a valid write and must not be read as "no argument given".
+          const raw = args.filter === undefined ? {} : args.filter;
+          const problem = state.notices.setFilter(channel, raw);
+          if (problem) return failure(`the ${channel} filter was not saved: ${problem}`);
+          return success({ channel, ...describeFilter(state.notices.filterFor(channel)) });
+        }
         default: return failure(`unknown action: ${args.action}`);
       }
     } catch (error) { return failure(error); }

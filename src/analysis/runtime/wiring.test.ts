@@ -258,6 +258,57 @@ test('notifications reach a webhook or a file, and a failure stays visible', asy
   resetRuntime();
 });
 
+test('a channel filter is applied by the engine, and a bad one is refused at the door', async () => {
+  resetRuntime();
+  const context = ctx('notify');
+  const registry = createDefaultRegistry();
+  const bodies: string[] = [];
+  setNotifyTransport(async (_url, body) => { bodies.push(body); return { ok: true, status: 200 }; });
+  const notify = (args: Record<string, any>) => registry.get('notify')!.execute(args, context);
+
+  const set = await notify({ action: 'filter', channel: 'webhook', filter: { min_level: 'warn' } });
+  assert.equal(set.data.min_level, 'warn');
+  assert.equal(set.data.unrestricted, false);
+
+  // The filter belongs to the channel, so a send does not have to remember it —
+  // and a send cannot opt out of it.
+  const quiet = await notify({ action: 'send', title: 'scan started', channel: 'webhook', url: 'https://hook.test/x' });
+  assert.equal(quiet.data.filtered, true);
+  assert.equal(quiet.data.delivered, false);
+  assert.equal(bodies.length, 0, 'a filtered notice never reaches the transport');
+
+  const loud = await notify({ action: 'send', level: 'error', title: 'critical found', channel: 'webhook', url: 'https://hook.test/x' });
+  assert.equal(loud.data.delivered, true);
+  assert.equal(bodies.length, 1);
+
+  // A misspelled floor would degrade to "no gate" and quietly turn a graded
+  // channel into a firehose, so the write is refused rather than stored.
+  const refused = await notify({ action: 'filter', channel: 'webhook', filter: { min_level: 'severe' } });
+  assert.equal(refused.success, false);
+  assert.match(String(refused.error), /not a level/);
+  const after = await notify({ action: 'stats' });
+  assert.equal(after.data.filters.webhook.min_level, 'warn', 'the refused write changed nothing');
+  assert.equal(after.data.filtered, 1);
+  assert.equal(after.data.failed, 0, 'a filtered notice is not a failure');
+
+  // A task-scoped channel only takes notices that name the task, which is why
+  // `send` carries the finding's task at all.
+  await notify({ action: 'filter', channel: 'webhook', filter: { task_ids: ['task_a'] } });
+  const wrongTask = await notify({ action: 'send', level: 'error', title: 'elsewhere', channel: 'webhook', url: 'https://hook.test/x', task_id: 'task_b' });
+  assert.equal(wrongTask.data.filtered, true);
+  const rightTask = await notify({ action: 'send', level: 'error', title: 'here', channel: 'webhook', url: 'https://hook.test/x', task_id: 'task_a' });
+  assert.equal(rightTask.data.delivered, true);
+
+  // An empty object is the documented way to clear it, and must be a real write.
+  const cleared = await notify({ action: 'filter', channel: 'webhook', filter: {} });
+  assert.equal(cleared.data.unrestricted, true);
+  const afterClear = await notify({ action: 'send', title: 'anything goes now', channel: 'webhook', url: 'https://hook.test/x' });
+  assert.equal(afterClear.data.delivered, true);
+
+  setNotifyTransport(null);
+  resetRuntime();
+});
+
 test('the MCP server requires its token and hides dangerous tools by default', async () => {
   const registry = createDefaultRegistry();
   const server = new McpHttpServer({ registry, context: () => ctx('mcp') });

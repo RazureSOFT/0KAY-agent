@@ -7,6 +7,8 @@
  * table — a hidden policy nobody can read or change is wrong for somebody.
  */
 
+import { EMPTY_FILTER, matchesFilter, parseFilter, validateFilter, type NoticeFilter } from './filter.js';
+
 export type InterceptAction = 'allow' | 'block' | 'rewrite';
 export type Verdict = InterceptAction | 'prompt';
 
@@ -170,6 +172,14 @@ export interface NoticeInput {
   title: string;
   body?: string;
   channel?: string;
+  /**
+   * What the notice is about, when it is about something. A channel filter can
+   * only match on what the notice carries, so a finding notice that names
+   * neither its task nor its asset is a notice no filter can route.
+   */
+  taskId?: string;
+  vulnclass?: string;
+  assets?: string[];
 }
 
 export interface Notice {
@@ -179,20 +189,32 @@ export interface Notice {
   title: string;
   body: string;
   channel: string;
+  taskId?: string;
+  vulnclass?: string;
+  assets: string[];
   delivered: boolean;
   error?: string;
   duplicateOf?: string;
+  /** Refused by the channel's own filter. Recorded, so the filter is visible. */
+  filtered?: boolean;
 }
 
 /**
  * Notices deduplicate within a window and are rate limited. A delivery failure
  * is recorded on the notice itself: a notification system that reports success
  * because it wrote a line to its own queue is lying about the outside world.
+ *
+ * A channel may also carry a filter, which is applied here rather than by the
+ * caller — see `filter.ts` for why that direction matters. A notice the filter
+ * refuses is still recorded, and recorded as *filtered* rather than failed or
+ * delivered: a filter nobody can see working is indistinguishable from a
+ * channel that stopped working.
  */
 export class Notifier {
   private rows: Notice[] = [];
   private seq = 0;
   private lastByKey = new Map<string, number>();
+  private filters = new Map<string, NoticeFilter>();
   constructor(
     private readonly options: {
       now?: () => number;
@@ -202,6 +224,29 @@ export class Notifier {
     } = {},
   ) {}
 
+  /**
+   * Configure a channel's filter.
+   *
+   * Returns the reason it was refused, or null. Refusing rather than storing a
+   * bad filter is deliberate: a `min_level` typo degrades to "no gate", so the
+   * channel keeps delivering and quietly stops grading. The operator has to be
+   * told now, because nothing later will tell them.
+   */
+  setFilter(channel: string, raw: unknown): string | null {
+    const filter = parseFilter(raw);
+    const problem = validateFilter(filter);
+    if (problem) return problem;
+    this.filters.set(String(channel || '').trim() || 'log', filter);
+    return null;
+  }
+
+  filterFor(channel: string): NoticeFilter {
+    return this.filters.get(String(channel || '').trim() || 'log') || { ...EMPTY_FILTER };
+  }
+
+  listFilters(): Record<string, NoticeFilter> {
+    return Object.fromEntries(this.filters.entries());
+  }
   async send(
     input: NoticeInput,
     deliver?: (notice: Notice) => void | Promise<void>,
@@ -214,8 +259,21 @@ export class Notifier {
       title: String(input.title || ''),
       body: String(input.body || ''),
       channel: String(input.channel || 'log'),
+      assets: Array.isArray(input.assets) ? input.assets.map(String).filter(Boolean) : [],
+      ...(input.taskId ? { taskId: String(input.taskId) } : {}),
+      ...(input.vulnclass ? { vulnclass: String(input.vulnclass) } : {}),
       delivered: false,
     };
+    // The channel's filter runs before deduplication and before the rate limit:
+    // a notice this channel was never going to take must not consume a
+    // deduplication slot, and must not eat a token from the budget for the ones
+    // it does take.
+    if (!matchesFilter(this.filters.get(notice.channel), notice)) {
+      notice.filtered = true;
+      notice.error = 'refused by the channel filter';
+      this.push(notice);
+      return notice;
+    }
     const key = `${notice.channel}|${notice.level}|${notice.title}|${notice.body}`;
     const window = this.options.dedupeMs ?? 60_000;
     const last = this.lastByKey.get(key);
@@ -258,12 +316,13 @@ export class Notifier {
     return this.rows.filter((row) => !level || row.level === level).slice().reverse();
   }
 
-  stats(): { total: number; delivered: number; failed: number; suppressed: number } {
+  stats(): { total: number; delivered: number; failed: number; suppressed: number; filtered: number } {
     return {
       total: this.rows.length,
       delivered: this.rows.filter((row) => row.delivered).length,
-      failed: this.rows.filter((row) => !row.delivered && !row.duplicateOf).length,
+      failed: this.rows.filter((row) => !row.delivered && !row.duplicateOf && !row.filtered).length,
       suppressed: this.rows.filter((row) => !!row.duplicateOf).length,
+      filtered: this.rows.filter((row) => !!row.filtered).length,
     };
   }
 }
