@@ -1184,14 +1184,24 @@ export class SlidesTool extends Tool {
 
 export class BrowserTool extends Tool {
   get name(): string { return 'browser'; }
-  get description(): string { return 'Automate a real browser: goto/open a URL, screenshot, read text/html, click, type, press keys (combos like ctrl+a, shift+tab), run JavaScript, wait for a selector, go back/forward/reload, or start/stop the browser. Call action "status" for the live state.'; }
+  get description(): string { return 'Automate a real browser. action=snapshot numbers the page and lists its controls with refs (e1, e2, ...) — do that first and pass `ref` to the actions that take a target, which is more reliable than inventing a CSS selector. Then goto/open a URL, click/dblclick/hover/type/fill/select/check/uncheck, press keys (combos like ctrl+a, shift+tab), screenshot, read text/html, eval JavaScript, wait for a selector, handle a JS dialog, go back/forward/reload, or manage tabs. Call action "status" for the live state.'; }
   get dangerous(): boolean { return true; }
   get parameters(): Record<string, any> {
     return { type: 'object', required: ['action'], properties: {
-      action: { type: 'string', enum: ['status', 'start', 'goto', 'open', 'screenshot', 'frame', 'text', 'html', 'click', 'mouse', 'wheel', 'type', 'press', 'eval', 'wait', 'back', 'forward', 'reload', 'tabs', 'newtab', 'activate', 'closetab', 'stop', 'close'] },
+      action: { type: 'string', enum: ['status', 'start', 'goto', 'open', 'snapshot', 'find', 'screenshot', 'frame', 'text', 'html', 'click', 'dblclick', 'hover', 'mouse', 'wheel', 'type', 'fill', 'select', 'check', 'uncheck', 'press', 'eval', 'wait', 'dialog', 'back', 'forward', 'reload', 'tabs', 'newtab', 'activate', 'closetab', 'stop', 'close'] },
       id: { type: 'string', description: 'Tab id for activate/closetab.' },
-      url: { type: 'string' }, selector: { type: 'string' }, text: { type: 'string' }, key: { type: 'string' }, expression: { type: 'string' },
+      url: { type: 'string' },
+      selector: { type: 'string', description: 'CSS selector for the target element.' },
+      ref: { type: 'string', description: 'A ref from the last snapshot (e.g. e12). Preferred over selector for anything the snapshot listed.' },
+      query: { type: 'string', description: 'find: text to look for in the snapshot.' },
+      regex: { type: 'string', description: 'find: a regular expression instead of query.' },
+      value: { type: 'string', description: 'select: the option value or its visible label.' },
+      submit: { type: 'boolean', description: 'fill: press Enter afterwards.' },
+      accept: { type: 'boolean', description: 'dialog: accept (default) or dismiss.' },
+      text: { type: 'string' }, key: { type: 'string' }, expression: { type: 'string' },
       x: { type: 'integer' }, y: { type: 'integer' }, button: { type: 'string', enum: ['left', 'right'] },
+      count: { type: 'integer', description: 'click: number of clicks (2 = double-click).' },
+      limit: { type: 'integer', description: 'snapshot: maximum nodes to list.' },
       fullPage: { type: 'boolean' }, timeout: { type: 'integer' },
     }};
   }

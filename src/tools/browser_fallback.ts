@@ -29,7 +29,9 @@ const FETCH_ACTIONS = new Set(['goto', 'open', 'text', 'html', 'status']);
 
 /** Actions that can only be answered by a real rendering engine. */
 const ENGINE_ACTIONS = new Set([
-  'screenshot', 'frame', 'click', 'mouse', 'wheel', 'type', 'press',
+  'screenshot', 'frame', 'click', 'dblclick', 'hover', 'mouse', 'wheel',
+  'type', 'fill', 'select', 'check', 'uncheck', 'press',
+  'snapshot', 'find', 'dialog',
   'eval', 'wait', 'back', 'forward', 'reload', 'tabs', 'newtab',
   'activate', 'closetab',
 ]);
@@ -70,8 +72,12 @@ export function missingBrowserMessage(command: string, platform: string = proces
 function describeNeed(command: string): string {
   switch (String(command || '').toLowerCase()) {
     case 'screenshot': case 'frame': return 'render the page and photograph it';
-    case 'click': case 'mouse': return 'dispatch a click into the page';
-    case 'type': case 'press': return 'send keystrokes to the page';
+    case 'click': case 'dblclick': case 'mouse': return 'dispatch a click into the page';
+    case 'hover': return 'move a real pointer over the page, which is what hover menus watch';
+    case 'type': case 'fill': case 'press': return 'send keystrokes to the page';
+    case 'select': case 'check': case 'uncheck': return 'set the state of a form control';
+    case 'snapshot': case 'find': return 'read the live DOM and number its controls';
+    case 'dialog': return 'answer a dialog the page has opened';
     case 'eval': return 'run JavaScript inside the page and return its value';
     case 'wait': return 'observe the DOM changing over time';
     case 'back': case 'forward': case 'reload': return 'drive the page\'s own history';

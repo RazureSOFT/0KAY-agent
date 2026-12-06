@@ -101,6 +101,33 @@ const CHROME_CANDIDATES: Record<string, string[]> = {
 
 const LINUX_COMMANDS = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'];
 
+/**
+ * The attribute a snapshot stamps on the elements it numbered.
+ *
+ * A model reading a page can invent a CSS selector that matches nothing, and
+ * cannot see the DOM it is guessing about. A snapshot hands it short handles
+ * instead — `e12` — and the handle is a real attribute on a real element, so
+ * "click e12" either finds exactly the node the model was shown or fails saying
+ * the page moved. That is a different failure from "the selector did not match",
+ * which the model cannot tell apart from "there is no such button".
+ */
+const REF_ATTR = 'data-0kay-ref';
+
+/**
+ * Roles and tags a snapshot lists: what a person can act on or read as a landmark.
+ *
+ * `label` is deliberately absent. A label is not actionable, and its text is
+ * already the accessible name of the control it belongs to — listing it puts a
+ * second node with the same name directly above the real one, and the first node
+ * with a name is what a reader (or a model) picks. Filling the label instead of
+ * the input then looks like it worked and changed nothing.
+ */
+const SNAPSHOT_SELECTOR = [
+  'a[href]', 'button', 'input', 'select', 'textarea', 'summary',
+  '[role]', '[onclick]', '[contenteditable=""]', '[contenteditable="true"]',
+  '[tabindex]:not([tabindex="-1"])', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', '[aria-live]',
+].join(',');
+
 export class BrowserController {
   private process: ChildProcess | null = null;
   private cdp: CdpConnection | null = null;
@@ -409,6 +436,15 @@ export class BrowserController {
       case 'text': return this.readText(args);
       case 'html': return this.readHtml(args);
       case 'click': return this.click(args);
+      case 'dblclick': return this.click({ ...args, count: 2 });
+      case 'hover': return this.hover(args);
+      case 'select': return this.select(args);
+      case 'check': return this.check(args, true);
+      case 'uncheck': return this.check(args, false);
+      case 'fill': return this.fill(args);
+      case 'snapshot': return this.snapshot(args);
+      case 'find': return this.find(args);
+      case 'dialog': return this.dialog(args);
       case 'type': return this.type(args);
       case 'press': return this.press(args);
       case 'eval': return { value: await this.evaluate(String(args.expression || '')) };
@@ -551,35 +587,313 @@ export class BrowserController {
     await Promise.all(files.map((file) => fs.rm(file, { force: true }).catch(() => {})));
   }
 
+  /**
+   * The selector an action acts on: a ref from the last snapshot, or a CSS
+   * selector.
+   *
+   * A ref is not expanded into a CSS string the caller has to trust — it is an
+   * attribute stamped by the snapshot, so a ref that is no longer on the page
+   * matches nothing and fails. That distinction is the point: "no element for
+   * e12" means the page moved since the snapshot, while "no element for .submit"
+   * means the selector was invented, and a caller that cannot tell those apart
+   * retries the wrong thing.
+   */
+  private target(args: Record<string, any>): string {
+    const ref = args.ref ? String(args.ref).trim() : '';
+    if (ref) {
+      if (!/^e\d+$/.test(ref)) throw new Error(`ref must look like e12, got ${JSON.stringify(ref)}`);
+      return `[${REF_ATTR}="${ref}"]`;
+    }
+    return args.selector ? String(args.selector) : '';
+  }
+
+  /** Why a target was not found, in the terms the caller can act on. */
+  private missingTarget(selector: string): string {
+    if (selector.startsWith(`[${REF_ATTR}=`)) {
+      return `${selector} is not on the page any more — the page changed since that snapshot; take a new one`;
+    }
+    return `selector not found: ${selector}`;
+  }
+
+  /** Centre point of an element, scrolled into view. Throws when it is not there. */
+  private async boxFor(selector: string): Promise<{ x: number; y: number }> {
+    const box = await this.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center' });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    if (!box) throw new Error(this.missingTarget(selector));
+    return box;
+  }
+
   private async click(args: Record<string, any>): Promise<any> {
-    const selector = args.selector ? String(args.selector) : '';
+    const selector = this.target(args);
     let x = Number(args.x); let y = Number(args.y);
     if (selector) {
-      const box = await this.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
-      if (!box) throw new Error(`selector not found: ${selector}`);
+      const box = await this.boxFor(selector);
       x = box.x; y = box.y;
     }
-    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('click needs a selector or x/y');
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('click needs a selector, a ref, or x/y');
     const cdp = await this.ensureConnection();
     const button = args.button === 'right' ? 'right' : 'left';
+    const count = Math.max(1, Math.min(Number(args.count) || 1, 3));
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: count });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count });
     await this.settle(300);
-    return { clicked: selector || `${x},${y}` };
+    return { clicked: selector || `${x},${y}`, count };
+  }
+
+  private async hover(args: Record<string, any>): Promise<any> {
+    const selector = this.target(args);
+    if (!selector) throw new Error('hover needs a selector or a ref');
+    const box = await this.boxFor(selector);
+    const cdp = await this.ensureConnection();
+    // A real mouse move, not a synthetic mouseover event: menus that open on
+    // hover are usually driven by pointer position, and a dispatched event does
+    // not move the pointer they are watching.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y });
+    await this.settle(250);
+    return { hovered: selector };
+  }
+
+  private async select(args: Record<string, any>): Promise<any> {
+    const selector = this.target(args);
+    if (!selector) throw new Error('select needs a selector or a ref');
+    const wanted = String(args.value ?? args.text ?? '');
+    const result = await this.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { ok: false, reason: 'not found' };
+      if (el.tagName !== 'SELECT') return { ok: false, reason: 'not a select element' };
+      const wanted = ${JSON.stringify(wanted)};
+      const options = Array.prototype.slice.call(el.options);
+      // Value first, then visible label: a caller reading the page sees the
+      // label, and the value is often an opaque id it never saw.
+      let hit = options.filter((o) => o.value === wanted)[0];
+      if (!hit) hit = options.filter((o) => String(o.textContent || '').trim() === wanted)[0];
+      if (!hit) return { ok: false, reason: 'no option ' + wanted, options: options.map((o) => ({ value: o.value, label: String(o.textContent || '').trim() })) };
+      el.value = hit.value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true, value: el.value };
+    })()`);
+    if (!result?.ok) {
+      const choices = Array.isArray(result?.options) ? ` (options: ${result.options.map((o: any) => o.label).join(', ')})` : '';
+      throw new Error(`select failed: ${result?.reason || 'unknown'}${choices}`);
+    }
+    await this.settle(150);
+    return result;
+  }
+
+  private async check(args: Record<string, any>, wanted: boolean): Promise<any> {
+    const selector = this.target(args);
+    if (!selector) throw new Error(`${wanted ? 'check' : 'uncheck'} needs a selector or a ref`);
+    const result = await this.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { ok: false, reason: 'not found' };
+      if (!('checked' in el)) return { ok: false, reason: 'not a checkbox or radio' };
+      if (el.checked !== ${wanted}) el.click();
+      return { ok: true, checked: el.checked };
+    })()`);
+    if (!result?.ok) throw new Error(`check failed: ${result?.reason || 'unknown'}`);
+    await this.settle(150);
+    return result;
+  }
+
+  private async fill(args: Record<string, any>): Promise<any> {
+    const selector = this.target(args);
+    if (!selector) throw new Error('fill needs a selector or a ref');
+    const text = String(args.text ?? args.value ?? '');
+    const result = await this.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { ok: false, reason: 'not found' };
+      el.focus();
+      if ('value' in el) el.value = ${JSON.stringify(text)};
+      else el.textContent = ${JSON.stringify(text)};
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true };
+    })()`);
+    if (!result?.ok) throw new Error(`fill failed: ${result?.reason || 'unknown'}`);
+    if (args.submit) {
+      await this.press({ key: 'Enter', selector });
+    }
+    await this.settle(150);
+    return { filled: selector, length: text.length, submitted: !!args.submit };
+  }
+
+  private async dialog(args: Record<string, any>): Promise<any> {
+    const cdp = await this.ensureConnection();
+    const accept = args.accept !== false;
+    const promptText = typeof args.text === 'string' ? args.text : undefined;
+    try {
+      await cdp.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) });
+    } catch (error) {
+      throw new Error(`no dialog is open, or it could not be handled: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await this.settle(150);
+    return { dialog: accept ? 'accepted' : 'dismissed' };
   }
 
   private async type(args: Record<string, any>): Promise<any> {
     const text = String(args.text ?? '');
     if (!text) throw new Error('text is required');
-    if (args.selector) {
-      const focused = await this.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(String(args.selector))}); if (!el) return false; el.focus(); return true; })()`);
-      if (!focused) throw new Error(`selector not found: ${args.selector}`);
+    const selector = this.target(args);
+    if (selector) {
+      const focused = await this.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.focus(); return true; })()`);
+      if (!focused) throw new Error(this.missingTarget(selector));
     }
     const cdp = await this.ensureConnection();
     await cdp.send('Input.insertText', { text });
     await this.settle(200);
     return { typed: text.length };
+  }
+
+  /**
+   * Number the page and describe what is on it.
+   *
+   * Returns both a node list and a compact rendering of it. The rendering is
+   * what a model actually reads: raw HTML of a real page is thousands of tokens
+   * of markup around a dozen controls, and the controls are the only part it can
+   * act on. Every listed node gets a ref, which is what makes the follow-up
+   * `click e12` land on the node that was shown rather than on a selector the
+   * model invented from a description.
+   */
+  private async snapshot(args: Record<string, any>): Promise<any> {
+    if (!this.process) return { url: '', title: '', count: 0, nodes: [], text: 'no browser is running — start it first' };
+    await this.ensureConnection();
+    const limit = Math.max(1, Math.min(Number(args.limit) || 300, 2000));
+    const nodes = await this.evaluate(`(() => {
+      const ATTR = ${JSON.stringify(REF_ATTR)};
+      // Refs are renumbered from scratch: a stale ref from an older snapshot
+      // must not keep pointing at a node this snapshot did not show.
+      const stale = document.querySelectorAll('[' + ATTR + ']');
+      for (let i = 0; i < stale.length; i++) stale[i].removeAttribute(ATTR);
+      const SEL = ${JSON.stringify(SNAPSHOT_SELECTOR)};
+      const clean = (value) => String(value == null ? '' : value).split(/\\s+/).filter(Boolean).join(' ').trim();
+      const nameOf = (el) => {
+        const aria = el.getAttribute('aria-label');
+        if (aria && aria.trim()) return clean(aria);
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+          if (el.labels && el.labels.length) {
+            const fromLabel = clean(el.labels[0].textContent);
+            if (fromLabel) return fromLabel;
+          }
+          const placeholder = el.getAttribute('placeholder');
+          if (placeholder && placeholder.trim()) return clean(placeholder);
+          if (typeof el.value === 'string' && el.value) return clean(el.value);
+          return '';
+        }
+        const own = clean(el.innerText || el.textContent);
+        if (own) return own.slice(0, 160);
+        const image = el.querySelector ? el.querySelector('img[alt]') : null;
+        return image ? clean(image.getAttribute('alt')) : '';
+      };
+      const roleOf = (el) => {
+        const explicit = el.getAttribute('role');
+        if (explicit) return explicit;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'a') return 'link';
+        if (tag === 'button') return 'button';
+        if (tag === 'select') return 'combobox';
+        if (tag === 'textarea') return 'textbox';
+        if (tag === 'summary') return 'disclosure';
+        if (tag === 'label') return 'label';
+        if (tag.length === 2 && tag[0] === 'h' && '123456'.indexOf(tag[1]) >= 0) return 'heading';
+        if (tag === 'input') {
+          const kind = String(el.getAttribute('type') || 'text').toLowerCase();
+          if (kind === 'checkbox') return 'checkbox';
+          if (kind === 'radio') return 'radio';
+          if (kind === 'submit' || kind === 'button' || kind === 'reset' || kind === 'image') return 'button';
+          if (kind === 'search') return 'searchbox';
+          if (kind === 'range') return 'slider';
+          return 'textbox';
+        }
+        return tag;
+      };
+      const shown = (el) => {
+        if (el.getClientRects().length === 0) return false;
+        const style = getComputedStyle(el);
+        return style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const out = [];
+      let n = 0;
+      const all = document.querySelectorAll(SEL);
+      for (let i = 0; i < all.length && out.length < ${limit}; i++) {
+        const el = all[i];
+        if (!shown(el)) continue;
+        const ref = 'e' + (++n);
+        el.setAttribute(ATTR, ref);
+        const node = { ref: ref, role: roleOf(el), name: nameOf(el), tag: el.tagName.toLowerCase() };
+        if (el.tagName === 'A') node.href = el.getAttribute('href') || '';
+        // Only where it means something. A checked property exists on every
+        // input element, so testing for the property reported an email field as
+        // unchecked — a state a text field does not have.
+        if (node.role === 'checkbox' || node.role === 'radio') node.checked = !!el.checked;
+        if (el.disabled) node.disabled = true;
+        if (typeof el.value === 'string' && el.value) node.value = el.value.slice(0, 120);
+        const kind = el.getAttribute('type');
+        if (kind) node.type = kind;
+        out.push(node);
+      }
+      return out;
+    })()`);
+    const list = Array.isArray(nodes) ? nodes : [];
+    const lines = list.map((node: any) => this.renderNode(node));
+    return {
+      url: await this.currentUrl().catch(() => ''),
+      title: String(await this.evaluate('document.title').catch(() => '')),
+      count: list.length,
+      nodes: list,
+      text: lines.join('\n'),
+    };
+  }
+
+  /** One snapshot node as the line a reader sees. `find` searches this same text. */
+  private renderNode(node: any): string {
+    const bits = [`- ${node.ref} ${node.role}`];
+    if (node.name) bits.push(`"${node.name}"`);
+    if (node.href) bits.push(`-> ${node.href}`);
+    if (node.type) bits.push(`[type=${node.type}]`);
+    if (typeof node.checked === 'boolean') bits.push(node.checked ? '[checked]' : '[unchecked]');
+    if (node.disabled) bits.push('[disabled]');
+    return bits.join(' ');
+  }
+
+  /**
+   * Search the current page for a control by its text.
+   *
+   * Takes a fresh snapshot first, because the refs it returns have to be refs
+   * that exist right now — a search that answered with handles from an older
+   * snapshot would be handing back stale ones.
+   */
+  private async find(args: Record<string, any>): Promise<any> {
+    const query = String(args.query ?? args.text ?? '').trim();
+    const pattern = String(args.regex ?? '').trim();
+    if (!query && !pattern) throw new Error('find needs a query or a regex');
+    if (pattern.length > 200) throw new Error('regex is too long to evaluate safely');
+    let test: (value: string) => boolean;
+    if (pattern) {
+      const delimited = /^\/(.*)\/([a-z]*)$/.exec(pattern);
+      try {
+        const re = delimited ? new RegExp(delimited[1], delimited[2]) : new RegExp(pattern);
+        test = (value: string) => re.test(value);
+      } catch (error) {
+        throw new Error(`regex is not valid: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      const needle = query.toLowerCase();
+      test = (value: string) => value.toLowerCase().includes(needle);
+    }
+    const snap = await this.snapshot({ limit: args.limit ?? 2000 });
+    // Matched against the rendered line, not against role and name joined some
+    // other way: what a caller searches for is what it was shown, so the query
+    // it writes while reading the snapshot has to be the query that works.
+    const matches = (snap.nodes || []).filter((node: any) => test(this.renderNode(node)));
+    return { count: matches.length, matches, url: snap.url, title: snap.title };
   }
 
   private async mouse(args: Record<string, any>): Promise<any> {
