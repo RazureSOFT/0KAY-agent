@@ -147,6 +147,17 @@ export function installEnricher(context: ToolContext, enricher: Enricher): void 
   getState(context).enricher = enricher;
 }
 
+/**
+ * The session's evidence store.
+ *
+ * Exposed for the same reason `enricherFor` is: the findings export has to
+ * check that a citation still hashes to what it hashed when it was recorded,
+ * and that check lives with the store rather than in the renderer.
+ */
+export function evidenceFor(context: ToolContext): EvidenceStore {
+  return getState(context).evidence;
+}
+
 export interface OutboundRequest {
   method: string;
   url: string;

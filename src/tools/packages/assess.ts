@@ -10,6 +10,8 @@ import {
   type Observation, type CraftMode,
 } from '../../analysis/craft/observe.js'
 import { CraftProject } from '../../analysis/craft/project.js'
+import { collectForExport, findingsBundle, findingsCsv } from '../../analysis/recon/findings_export.js'
+import { evidenceFor } from './runtime.js'
 
 // RECON's task system as one tool: background assessment tasks that run the
 // RECON loop on the session graph, outliving the call that started them. The
@@ -24,6 +26,7 @@ export class AssessmentsTool extends Tool {
       'action=list shows every task with status and coverage; action=get returns one task plus the live graph read (goals, open intents, findings, recent activity).',
       'action=control with operation=pause|resume|cancel|delete manages a task; a paused task resumes where the frontier left off. action=hint sends steering text the planner reads next round.',
       'action=report renders the task graph into a Markdown deliverable (goals, coverage, findings with evidence chains, open directions) written to the working directory — call report_artifacts with the returned path.',
+      'action=export writes the durable findings as files for a person: one summary, one CSV row per finding (UTF-8 with BOM, so a spreadsheet does not mangle non-ASCII), and one Markdown file per finding. Ordering is by how far each finding has been challenged — reproduced, then never retested, then inconclusive, then fixed — because there is no severity field to sort by. Every citation is re-hashed first, and a snapshot that no longer matches is marked rather than printed as if it still held.',
       'action=craft with operation=project|study|build|check|request|apply|ready|differences|artifacts|mode|threshold runs the four-stage Study → Build → Check → Ready loop on a craft task\'s own project (craft.json, capture/, app/, checks/, investigation.cany/, inbox/). study captures the original at 390/768/1280 once; check compares the rebuild there at every width, writes a "how alike" report with a mismatch list and difference images, and only reaches Ready when the score clears the threshold with no open change requests.',
       'action=observe / action=compare are the low-level measurement tools behind it: computed styles, real geometry, interaction states and a pixel-level screenshot diff with confidence and limitations.',
       'Caps: one running task per session, four overall. Prefer this over deep_scan when the work should be watchable and steerable.',
@@ -34,7 +37,7 @@ export class AssessmentsTool extends Tool {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['create', 'list', 'get', 'control', 'hint', 'say', 'trace', 'report', 'findings', 'retests', 'retest', 'observe', 'compare', 'craft'] },
+        action: { type: 'string', enum: ['create', 'list', 'get', 'control', 'hint', 'say', 'trace', 'report', 'findings', 'export', 'retests', 'retest', 'observe', 'compare', 'craft'] },
         kind: { type: 'string', enum: ['recon', 'engineering', 'craft'], description: 'create: what kind of assessment. recon proves facts about targets (default); engineering changes a code base or a deployed system; craft studies something observable, rebuilds it, then compares and refines until they match.' },
         permission_mode: { type: 'string', enum: ['normal', 'full_access'], description: 'create: what this task\'s workers may do without asking. full_access skips approval for dangerous tools; the mode sticks to the task, so a resume does not inherit the caller\'s current setting.' },
         intent_id: { type: 'string', description: 'trace: the worker intent node id.' },
@@ -46,7 +49,9 @@ export class AssessmentsTool extends Tool {
         intents: { type: 'integer', minimum: 1, maximum: 120 },
         concurrency: { type: 'integer', minimum: 1, maximum: 6 },
         timeoutMs: { type: 'integer', minimum: 10000, maximum: 3600000 },
-        id: { type: 'string', description: 'get/control/hint/report/findings: the task id.' },
+        id: { type: 'string', description: 'get/control/hint/report/findings: the task id. export: narrow to this task\'s findings; omit for every finding.' },
+        format: { type: 'string', enum: ['bundle', 'markdown', 'csv'], description: 'export: bundle writes findings.md, findings.csv and one .md per finding; markdown and csv return the text without touching disk.' },
+        dir: { type: 'string', description: 'export: where to write the bundle (default <cwd>/findings-export).' },
         finding_id: { type: 'string', description: 'retests/retest: the durable finding row id (from findings).' },
         url: { type: 'string', description: 'observe: the surface to read — a URL, or a local build path with the `local` flag.' },
         local: { type: 'boolean', description: 'observe/compare: treat `url` as a directory on disk instead of a URL.' },
@@ -151,6 +156,52 @@ export class AssessmentsTool extends Tool {
         // retest can point at, and it survives the run that produced it.
         case 'findings':
           return success({ findings: manager.findings.forTask(String(args.id || '')) })
+        case 'export': {
+          // Which findings: one assessment when `id` is given, otherwise every
+          // finding this manager holds. An export scoped to a task is the
+          // common case (it is what a report for that task cites); the
+          // unscoped one is what a person wants when closing out a period.
+          const taskId = String(args.id || '').trim()
+          const findings = taskId
+            ? manager.findings.forTask(taskId)
+            : manager.findings.all()
+          if (!findings.length) return failure(taskId ? `assessment ${taskId} has no findings to export` : 'there are no findings to export')
+          const evidence = evidenceFor(context)
+          const rows = collectForExport({
+            findings,
+            evidence: evidence.list(),
+            retests: findings.flatMap((finding) => manager.findings.forFinding(finding.id)),
+            // The point of the check: an export that lists a citation without
+            // confirming it still holds is repeating a claim it did not verify.
+            verify: (id) => evidence.verify(id).ok,
+          })
+          const format = String(args.format || 'bundle')
+          const generatedAt = new Date()
+          if (format === 'csv') {
+            return success({ format, csv: findingsCsv(rows), findings: rows.length })
+          }
+          const bundle = findingsBundle(rows, generatedAt)
+          if (format === 'markdown') {
+            return success({ format, markdown: bundle.summary, findings: rows.length })
+          }
+          const dir = args.dir
+            ? String(args.dir)
+            : path.join(context.cwd || process.cwd(), 'findings-export')
+          await fs.mkdir(path.join(dir, 'findings'), { recursive: true })
+          await fs.writeFile(path.join(dir, 'findings.md'), bundle.summary, 'utf8')
+          await fs.writeFile(path.join(dir, 'findings.csv'), bundle.csv, 'utf8')
+          const written: string[] = [path.join(dir, 'findings.md'), path.join(dir, 'findings.csv')]
+          for (const file of bundle.files) {
+            const target = path.join(dir, 'findings', file.name)
+            await fs.writeFile(target, file.content, 'utf8')
+            written.push(target)
+          }
+          return success({
+            format, dir, findings: rows.length, files: written,
+            broken_evidence: rows.reduce((total, row) => total + row.brokenEvidence.length, 0),
+            note: 'call report_artifacts with these paths so the user gets clickable links',
+          })
+        }
         case 'retests': {
           const findingId = String(args.finding_id || '').trim()
           if (!findingId) return failure('finding_id is required for retests')
