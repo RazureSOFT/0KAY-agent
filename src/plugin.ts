@@ -131,6 +131,13 @@ async function registerWithCore(proto: any): Promise<string | null> {
             help: 'Agent LLM 采样温度（0–2）',
           },
           {
+            key: 'step_budget',
+            type: 'number',
+            label: '单轮步数预算',
+            defaultValue: '0',
+            help: '一个任务最多跑多少步（一步 = 一次模型请求及其工具调用）。**0 = 不限制**（默认）。\\n\\n填了正数就到点**收尾**，不是报错终止：最后一轮让 Agent 把已识别但没落库的结论写回（`record_fact` / `report_finding` / `insert_assets` 这类记账工具仍可用），再用一句话总结本轮做了什么。收尾期间会拒绝所有会动世界的工具——这是代码里的门禁，不是提示词里的请求。\\n\\n（旧的「最大迭代次数」已废弃：那是个硬截断，会在任务干到一半时把这一轮砍掉。需要限制请用这一项。）',
+          },
+          {
             key: 'max_concurrent_tasks',
             type: 'number',
             label: '最大并发任务',
@@ -718,6 +725,7 @@ async function pollAgentSettings(): Promise<void> {
       // `behaviour.model` default has to ask before it may apply.
       ...(values.temperature === undefined ? {} : { temperature: Number(values.temperature) }),
       max_iterations: Number(values.max_iterations ?? 10),
+      step_budget: Number(values.step_budget ?? 0),
       max_concurrent_tasks: Number(values.max_concurrent_tasks ?? 5),
       default_agent_type:
         typeof values.default_agent_type === 'string' ? values.default_agent_type : 'general',

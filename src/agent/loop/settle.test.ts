@@ -22,6 +22,8 @@ function deps(over: Partial<SettleTurnDeps> = {}): SettleTurnDeps & { rows: any[
     result: 'the answer',
     truncatedTurns: 0,
     humanTakeover: false,
+    stop: 'finished',
+    delivery: { toolCalls: 0, mutations: 0, refusals: { platform: 0, target: 0 }, status: 'ok' },
     completionRate: 100,
     gateMode: '',
     caller: 'agent',
@@ -114,4 +116,34 @@ test('a failing note writer does not fail the task', async () => {
   // A cwd that cannot be written to: notes are a log, not a deliverable.
   const d = deps({ cwd: '\0invalid-path' });
   assert.equal(await settleTurn(d), 'the answer');
+});
+
+test('a turn with no answer text is explained instead of being returned blank', async () => {
+  const d = deps({
+    result: '',
+    stop: 'budget',
+    budget: 7,
+    delivery: { toolCalls: 7, mutations: 2, refusals: { platform: 0, target: 1 }, status: 'thin' },
+  });
+  const result = await settleTurn(d);
+  assert.match(result, /^_\(No answer text\./, 'the absence of an answer leads, so it is not read as one');
+  assert.match(result, /reached its step budget of 7/);
+  assert.match(result, /7 tool calls ran, 2 of which changed files/);
+  assert.match(result, /1 call was refused by the target/);
+  assert.match(result, /Delivery verdict: thin/);
+});
+
+test('a turn that did answer is left alone', async () => {
+  const result = await settleTurn(deps({ result: 'the answer' }));
+  assert.equal(result, 'the answer');
+  assert.ok(!result.includes('No answer text'));
+});
+
+test('an empty answer is not also told it was truncated', async () => {
+  // The truncation notice talks about "the answer". With no answer, it would
+  // describe the note that replaced it.
+  const d = deps({ result: '', truncatedTurns: 2, stop: 'budget', budget: 3 });
+  const result = await settleTurn(d);
+  assert.ok(!/truncated by the model's output limit/.test(result), result);
+  assert.match(result, /No answer text/);
 });

@@ -53,6 +53,31 @@ test('a read-only explorer cannot write', async () => {
   assert.match((outcome as any).error, /strictly read-only/)
 })
 
+test('a settling turn may only write back what it already found', async () => {
+  // The settlement round is the one place where "stop probing" has to be a gate
+  // rather than a prompt: a settlement that keeps scanning is just a longer
+  // turn, which is exactly what the budget was meant to prevent.
+  const blocked = await authorizeToolCall(deps({ tool: 'bash', args: { command: 'nmap -sV tgt' }, options: { settling: '1' } }))
+  assert.equal(blocked.allow, false)
+  assert.ok((blocked as any).error.startsWith(PLATFORM_BLOCK_MARKER))
+  assert.match((blocked as any).error, /step budget is spent/)
+
+  // The bookkeeping tools are the reason the round exists, and they stay open.
+  for (const tool of ['record_fact', 'report_finding', 'insert_assets', 'add_intent', 'prove_goal']) {
+    const outcome = await authorizeToolCall(deps({ tool, args: { fact: 'x' }, options: { settling: '1' } }))
+    assert.equal(outcome.allow, true, `${tool} must remain available during settlement`)
+  }
+})
+
+test('settlement also refuses file edits, not just commands', async () => {
+  // write/edit can act on the world, and findings belong in the bookkeeping
+  // tools rather than in a file the next task will not read.
+  for (const tool of ['write', 'edit', 'browser', 'computeruse']) {
+    const outcome = await authorizeToolCall(deps({ tool, args: {}, options: { settling: '1' } }))
+    assert.equal(outcome.allow, false, `${tool} must be refused during settlement`)
+  }
+})
+
 test('a blocking rule refuses, and the model is told who refused', async () => {
   const d = deps({ guardRules: [rule()] })
   const outcome = await authorizeToolCall(d)

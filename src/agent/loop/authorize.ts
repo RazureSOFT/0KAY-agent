@@ -4,8 +4,11 @@
 // method a reader most needs to be able to check, because every step is a
 // refusal that has to be *right* rather than merely present:
 //
-//   1. **Read-only explorers cannot write.** Not a prompt instruction — a
-//      sub-agent that edits source is verifying its own fix.
+//   1. **The turn's mode.** A read-only explorer cannot write, and a turn that
+//      has spent its step budget may only write back what it already found.
+//      Neither is a prompt instruction: a sub-agent that edits source is
+//      verifying its own fix, and a settlement that keeps scanning is just a
+//      longer turn.
 //   2. **A role's tool contract.** A planner that writes is a worker that
 //      skipped the plan. Roles were prompt-only before this check, so the
 //      contract was a suggestion.
@@ -158,10 +161,22 @@ export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorizat
   const { tool } = deps;
   let args = deps.args;
 
-  // 1. An explorer runs strictly read-only. `finish` and `question` are
-  //    answered by the caller before this point, so they are not listed.
+  // 1. The mode this call runs under. Both clauses are the same kind of rule —
+  //    a mode the turn is in forbids a tool outright — and both are enforced
+  //    here rather than asked for in the prompt, because a prompt that says "do
+  //    not run commands" while the loop still runs them is a suggestion.
+  //    `finish` and `question` are answered by the caller before this point, so
+  //    they are not listed.
   if (deps.options.read_only_tools === '1' && !EXPLORE_READ_ONLY_TOOLS.has(tool)) {
     return { allow: false, error: `${tool} is disabled: explorer sub-agents run strictly read-only` };
+  }
+  //    The settlement round exists to write back what a budgeted turn already
+  //    found. `ALWAYS_SAFE_TOOLS` is exactly the set that cannot act on the
+  //    world, which is the same requirement, so it is reused rather than
+  //    duplicated — two lists would drift and the settlement would slowly gain
+  //    tools nobody meant to allow.
+  if (deps.options.settling === '1' && !ALWAYS_SAFE_TOOLS.has(tool)) {
+    return { allow: false, error: platformBlock(`${tool}: this turn's step budget is spent, and the settlement round may only write back what was already found`) };
   }
 
   // 2. The role's tool contract.

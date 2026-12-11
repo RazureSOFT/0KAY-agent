@@ -20,6 +20,7 @@ import { prepareCall } from './loop/call.js';
 import { composeStep } from './loop/step.js';
 import { iterateStep, type IterateDeps } from './loop/iterate.js';
 import { runLoop } from './loop/run.js';
+import type { StopReason } from './loop/terminal.js';
 import { COMPACTION_SCHEMA_PROMPT, SUMMARY_MARKER, chunkPrompt, existingSummary, planFold, prepareChunks, renderChunk } from './loop/compact.js';
 import { ShadowLog, recordMessage } from './session/session.js';
 import { appendEvent } from './session/persist.js';
@@ -161,6 +162,16 @@ export interface AgentSettings {
   model_id?: string;
   temperature?: number;
   max_iterations?: number;
+  /**
+   * Steps one turn may take before it settles. 0 = no budget (default).
+   *
+   * Distinct from `max_iterations`, which is legacy and inert on purpose: a
+   * turn cut off at a step count used to truncate real work, so that setting
+   * was retired. Running out of *this* budget is a different event — the loop
+   * spends a final round writing back what it found and then reports it — which
+   * is why it can be offered again under a name that says what it does.
+   */
+  step_budget?: number;
   max_concurrent_tasks?: number;
   default_agent_type?: string;
   sandbox_mode?: string;
@@ -469,6 +480,7 @@ export class Agent {
       model_id: '',
       temperature: 0.7,
       max_iterations: this.config.maxIterations,
+      step_budget: 0,
       max_concurrent_tasks: 5,
       default_agent_type: 'general',
       sandbox_mode: 'workspace-write',
@@ -1238,14 +1250,23 @@ export class Agent {
       result = loop.result;
       const { truncatedTurns, humanTakeover, lastModel: ranModel } = loop;
       lastModel = ranModel;
-      if (!result.trim() || result.startsWith('[mocr offline]')) throw new Error(result || 'Model returned an empty response');
+      if (result.startsWith('[mocr offline]')) throw new Error(result);
+      // A turn that ran tools and wrote no text is not a failed turn — it is a
+      // turn whose result has to be explained instead of shown, which
+      // `settleTurn` does. A turn that ran nothing and said nothing is a model
+      // or transport failure, and calling that "success with a note" would hide
+      // the one case where the agent genuinely produced no work.
+      if (!result.trim() && supervisor.toolCallCount === 0) {
+        throw new Error('Model returned an empty response');
+      }
       context.signal.throwIfAborted();
       // Everything after the answer exists runs in `loop/settle.ts`: the
-      // handoff, the workspace notes, the gate row, the truncation notice and
-      // the plugin's taskEnd hook. None of them may fail the task.
+      // handoff, the workspace notes, the gate row, the truncation notice, the
+      // empty-answer note and the plugin's taskEnd hook. None of them may fail
+      // the task.
       return await this.settleTask({
         taskId, context, gate, gateMode, cwd, depth, options, supervisor,
-        result, truncatedTurns, humanTakeover, lastModel,
+        result, truncatedTurns, humanTakeover, lastModel, stop: loop.stop, budget: loop.budget,
       });
     }, depth > 0);
     } finally {
@@ -1300,8 +1321,14 @@ export class Agent {
     truncatedTurns: number;
     humanTakeover: boolean;
     lastModel: string;
+    /** How the loop ended, so an empty answer can say why instead of being blank. */
+    stop: StopReason;
+    budget?: number;
   }): Promise<string> {
-    const { taskId, context, gate, cwd, depth, options, supervisor, truncatedTurns, humanTakeover, lastModel } = input;
+    const { taskId, context, gate, cwd, depth, options, supervisor, truncatedTurns, humanTakeover, lastModel, stop, budget } = input;
+    // Asked once: the note and the gate row both read it, and two calls could
+    // report two different states of a supervisor that is still being updated.
+    const report = supervisor.report();
     return settleTurn({
       taskId,
       sessionId: context.sessionId,
@@ -1311,6 +1338,17 @@ export class Agent {
       result: input.result,
       truncatedTurns,
       humanTakeover,
+      stop,
+      budget,
+      // Facts for the note that replaces an empty answer. Read from the
+      // supervisor rather than recomputed: it already counts calls, mutations
+      // and refusals, and a second count would be a second answer.
+      delivery: {
+        toolCalls: supervisor.toolCallCount,
+        mutations: report.mutations,
+        refusals: report.refusals,
+        status: report.status,
+      },
       completionRate: gate.ledger.current.completionRate,
       gateMode: input.gateMode,
       caller: String(options.caller_id || ''),
@@ -1326,7 +1364,7 @@ export class Agent {
         })) raw += chunk.chunk || '';
         return raw;
       },
-      report: () => supervisor.report(),
+      report: () => report,
       recordGateRow: (row) => taskRecorder.record(row as any),
       taskEnd: this.extensions && depth === 0
         ? (payload) => { void this.extensions!.taskEnd(payload) }
@@ -1461,7 +1499,7 @@ export class Agent {
     runtimeDirectives: string;
     libraryBlock: string;
     gateDirective: string;
-  }): Promise<{ result: string; truncatedTurns: number; humanTakeover: boolean; lastModel: string }> {
+  }): Promise<{ result: string; truncatedTurns: number; humanTakeover: boolean; lastModel: string; stop: StopReason; budget?: number }> {
     const { taskId, context, gate, options, prep, type, depth, supervisor } = input;
     let lastPromptTokens = 0;
     let lastCachedTokens = 0;
@@ -1472,9 +1510,16 @@ export class Agent {
     const loop = await runLoop({
       taskId,
       context,
-      composeStep: (stepIndex, usedTokens) => this.composeStep({
+      // The operator's per-turn budget. 0 means "no budget", and the loop's own
+      // ceiling is what stops a run that never finishes.
+      budget: this.settings.step_budget,
+      composeStep: (stepIndex, usedTokens, extraDirective) => this.composeStep({
         context, gate, options, prep, step: stepIndex, usedTokens,
-        runtimeDirectives: input.runtimeDirectives, libraryBlock: input.libraryBlock, gateDirective: input.gateDirective,
+        // The settlement instruction is appended after the standing directives
+        // rather than replacing them: it is the newest and most specific
+        // instruction in the turn, and it has to read as one.
+        runtimeDirectives: [input.runtimeDirectives, extraDirective].filter(Boolean).join('\n\n'),
+        libraryBlock: input.libraryBlock, gateDirective: input.gateDirective,
       }),
       iterateStep: (stepNumber, gateBlocks, step) => this.iterateStep({
         context, gate, supervisor, type, depth, prep, step: stepNumber, gateBlocks,
@@ -1496,7 +1541,7 @@ export class Agent {
       onContext: (fill) => { this.lastContext = fill },
       onFold: () => { lastPromptTokens = 0 },
     });
-    return { result: loop.result, truncatedTurns: loop.truncatedTurns, humanTakeover: loop.humanTakeover, lastModel };
+    return { result: loop.result, truncatedTurns: loop.truncatedTurns, humanTakeover: loop.humanTakeover, lastModel, stop: loop.stop, budget: loop.budget };
   }
 
   /**

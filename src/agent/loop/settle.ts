@@ -10,6 +10,9 @@
 //   - the gate's report, as machine data on the task stream;
 //   - the truncation notice, because a reply cut off by the token ceiling
 //     otherwise just stops;
+//   - the empty-answer note, because a turn that produced no text and a turn
+//     that did nothing look identical on screen, and that is the one reading
+//     that is usually wrong;
 //   - the plugin's taskEnd hook.
 //
 // None of them may fail the task: by this point the answer is decided, and a
@@ -21,6 +24,7 @@ import * as path from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { buildHandoffDoc } from '../handoff.js';
 import { appendAgentNote } from '../agent_workspace.js';
+import { explainEmptyAnswer, type StopReason } from './terminal.js';
 
 export interface SettleTurnDeps {
   taskId: string;
@@ -33,6 +37,23 @@ export interface SettleTurnDeps {
   truncatedTurns: number;
   /** A reviewer refused and the task is now the user's to finish. */
   humanTakeover: boolean;
+  /** How the loop ended, so an empty answer can say why. */
+  stop: StopReason;
+  /** The budget that was hit, when `stop === 'budget'`. */
+  budget?: number;
+  /**
+   * The supervisor's counts, for the note that replaces an empty answer.
+   *
+   * Passed in rather than read from `report()` inside this module because
+   * `report()` is a callback the caller owns — the note is built before the
+   * gate row is written, and it should describe the same instant.
+   */
+  delivery: {
+    toolCalls: number;
+    mutations: number;
+    refusals: { platform: number; target: number };
+    status?: string;
+  };
   completionRate: number;
   gateMode: string;
   caller: string;
@@ -127,10 +148,29 @@ export async function settleTurn(deps: SettleTurnDeps): Promise<string> {
     } catch { }
   }
 
+  // A turn that produced no text is not a turn that did nothing, but on screen
+  // the two are identical. Say why it ended and what ran.
+  //
+  // `hadText` is captured before the note replaces the empty string, because the
+  // truncation notice below talks about "the answer" — and when there was no
+  // answer, a notice saying it was truncated describes the note that replaced
+  // it, which is both wrong and confusing.
+  const hadText = Boolean(result.trim());
+  if (!hadText) {
+    result = explainEmptyAnswer({
+      stop: deps.stop,
+      budget: deps.budget,
+      toolCalls: deps.delivery.toolCalls,
+      mutations: deps.delivery.mutations,
+      refusals: deps.delivery.refusals,
+      status: deps.delivery.status,
+    });
+  }
+
   // A turn cut off by the token ceiling is invisible otherwise: the reply just
   // stops. Say so once, at the end, so the reader knows the answer is short
   // because of a limit and not because the agent decided it was done.
-  if (deps.truncatedTurns > 0 && result) {
+  if (deps.truncatedTurns > 0 && hadText) {
     // English, like every other line the agent writes on its own behalf: this is
     // a note about the tool chain, not localised UI copy.
     result += `

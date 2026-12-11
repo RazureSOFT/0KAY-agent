@@ -101,7 +101,16 @@ export const CONFIG_ROWS: readonly ConfigRow[] = [
   { id: 'model_id', accept: accept.text, coerce: trimmed, note: 'empty = let the router choose' },
   // Clamped but not floored: temperature is a real number, and `1.7` means 1.7.
   { id: 'temperature', accept: accept.num, coerce: clamp(0, 2) },
+  // Legacy, and deliberately inert: a regression test pins that execution
+  // continues past this value, because capping a turn at N steps truncated real
+  // work. It is still stored so an old config keeps loading, but nothing reads
+  // it — `step_budget` is the setting that works, and it settles instead of
+  // cutting the turn off.
   { id: 'max_iterations', accept: accept.numAtLeast(1), coerce: floor, side: 'maxIterations' },
+  // 0 = no per-turn budget (the default). A positive value settles when it runs
+  // out rather than throwing, so the turn ends with what it found written back
+  // and one sentence about it.
+  { id: 'step_budget', accept: accept.numAtLeast(0), coerce: floor, side: 'stepBudget' },
   { id: 'max_concurrent_tasks', accept: accept.numAtLeast(1), coerce: floor, side: 'concurrency' },
   // Not trimmed, and whitespace is accepted as given. Preserved rather than
   // corrected: a whitespace agent type fails loudly in the one place that
