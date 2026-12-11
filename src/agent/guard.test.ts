@@ -259,6 +259,32 @@ test('the audit log can be filtered by tool, verdict and time', () => {
   assert.equal(log.list({ limit: 1 }).entries[0].summary, 'c', 'the limit keeps the newest');
 });
 
+test('an entry can be completed by the id the log handed out', () => {
+  // The decision alone answers the wrong question: "who let that run" is only
+  // half of it, and the other half is whether it worked.
+  const log = new AuditLog();
+  const id = log.record({ at: 1, tool: 'bash', verdict: 'allow', reason: '', summary: 'command=ls' });
+  assert.equal(log.list().entries[0].outcome, undefined, 'still running, so nothing is claimed yet');
+  assert.equal(log.complete(id, 'succeeded'), true);
+  assert.equal(log.list().entries[0].outcome, 'succeeded');
+});
+
+test('completing an id the log no longer holds is reported, not invented', () => {
+  const log = new AuditLog(1);
+  const stale = log.record({ at: 1, tool: 'bash', verdict: 'allow', reason: '', summary: 'a' });
+  log.record({ at: 2, tool: 'bash', verdict: 'allow', reason: '', summary: 'b' });
+  assert.equal(log.complete(stale, 'failed'), false, 'the entry was dropped; the caller must not believe it landed');
+});
+
+test('ids stay unique across a clear, so an old result cannot land on a new entry', () => {
+  const log = new AuditLog();
+  const first = log.record({ at: 1, tool: 'bash', verdict: 'allow', reason: '', summary: 'a' });
+  log.clear();
+  const second = log.record({ at: 2, tool: 'bash', verdict: 'allow', reason: '', summary: 'b' });
+  assert.notEqual(first, second);
+  assert.equal(log.complete(first, 'failed'), false, 'the old id must not resolve to the new entry');
+});
+
 test('the audit summary counts both verdicts', () => {
   const log = new AuditLog();
   log.record({ at: 1, tool: 'bash', verdict: 'allow', reason: '', summary: '' });

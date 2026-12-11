@@ -92,7 +92,19 @@ export function platformBlock(reason: string): string {
   ].join(' ');
 }
 
+/**
+ * What a call did after it was allowed to run.
+ *
+ * `unknown` is not a synonym for `failed`: a tool can be interrupted, or its
+ * final event lost, and recording that as a failure would be inventing an
+ * outcome. The distinction is the whole reason this is recorded rather than
+ * assumed.
+ */
+export type AuditOutcome = 'succeeded' | 'failed' | 'unknown';
+
 export interface AuditEntry {
+  /** Assigned by the log when the caller does not supply one. */
+  id: string;
   /** Milliseconds since epoch. */
   at: number;
   tool: string;
@@ -104,7 +116,26 @@ export interface AuditEntry {
   rule?: string;
   /** A short, redacted description of the call. Never the full argument text. */
   summary: string;
+  /**
+   * What happened next. Absent while the call is still running, and absent for
+   * a refused call, which never ran at all.
+   *
+   * Recorded because the decision alone answers the wrong question. "Who let
+   * that run" is only half of it — the other half is whether it worked, and an
+   * audit that stops at the verdict leaves an operator matching tool names and
+   * timestamps to find out, which is a guess whenever the same tool ran twice.
+   */
+  outcome?: AuditOutcome;
 }
+
+/**
+ * What a caller supplies to `record`.
+ *
+ * The id is optional here and required on the entry, so a caller that does not
+ * care about the outcome does not have to invent one, while a caller that does
+ * gets the log's own id back rather than threading a guess through the call.
+ */
+export type AuditInput = Omit<AuditEntry, 'id'> & { id?: string };
 
 export interface GuardRule {
   /** Label shown in the audit entry. */
@@ -362,15 +393,46 @@ export function parseRules(raw: string): GuardRule[] {
 export class AuditLog {
   private entries: AuditEntry[] = [];
   private dropped = 0;
+  /**
+   * Never reset, not even by `clear()`.
+   *
+   * An id that can be handed out twice is an id that cannot be used to join a
+   * record to a result, and the join is the point of having one.
+   */
+  private sequence = 0;
 
   constructor(private readonly limit = 2000) {}
 
-  record(entry: AuditEntry): void {
-    this.entries.push(entry);
+  /** Appends the entry and returns its id, so the caller can report the outcome. */
+  record(entry: AuditInput): string {
+    this.sequence += 1;
+    const id = entry.id || `audit_${this.sequence}`;
+    this.entries.push({ ...entry, id });
     if (this.entries.length > this.limit) {
       this.dropped += this.entries.length - this.limit;
       this.entries = this.entries.slice(-this.limit);
     }
+    return id;
+  }
+
+  /**
+   * Records what the call did, by the id `record` returned.
+   *
+   * Returns false when the entry has already been dropped from the bounded log,
+   * which is not an error — the caller has nothing useful to do about it, and
+   * the entry's absence already tells a reader that the log is not the whole
+   * story.
+   *
+   * Scanned from the end because the call being completed is almost always the
+   * most recent entry: a tool result arrives after the decision that allowed it.
+   */
+  complete(id: string, outcome: AuditOutcome): boolean {
+    for (let i = this.entries.length - 1; i >= 0; i -= 1) {
+      if (this.entries[i].id !== id) continue;
+      this.entries[i] = { ...this.entries[i], outcome };
+      return true;
+    }
+    return false;
   }
 
   /** Entries, newest last, optionally filtered. */

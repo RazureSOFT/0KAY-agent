@@ -35,6 +35,18 @@ export interface SystemRouteDeps {
     decide(id: string, allow: boolean, executorId: string): boolean;
     request(id: string, kind: string, tool: string, args: Record<string, any>, cwd: string): Promise<unknown>;
   };
+  /**
+   * The gate's own record: every tool call the policy chain allowed or refused,
+   * with what it then did.
+   *
+   * A report route, like the rest of this file. The log was written and never
+   * read, which made "who let that run, and did it work" a question with no
+   * answer despite the answer being in memory.
+   */
+  audit: {
+    list(filter: { tool?: string; verdict?: 'allow' | 'block'; since?: number; limit?: number }): unknown;
+    summary(): unknown;
+  };
   settings: {
     model_id: string;
     context_window: number;
@@ -114,9 +126,26 @@ export async function systemRoute(
       };
     }
 
+    case 'audit_list': {
+      // Filters are validated here rather than passed through: `limit: 0` means
+      // "no limit" to the log, and a caller reading a typo as "give me
+      // everything" is how a panel request turns into a 2000-entry response.
+      const verdict = parsed.verdict === 'block' ? 'block' : parsed.verdict === 'allow' ? 'allow' : undefined;
+      const since = Number(parsed.since);
+      const limit = Number(parsed.limit);
+      return ok({
+        ...(deps.audit.list({
+          ...(typeof parsed.tool === 'string' && parsed.tool ? { tool: parsed.tool } : {}),
+          ...(verdict ? { verdict } : {}),
+          ...(Number.isFinite(since) && since > 0 ? { since } : {}),
+          ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
+        }) as Record<string, unknown>),
+        summary: deps.audit.summary(),
+      });
+    }
+
     case 'context_usage':
       return contextUsage(parsed, deps);
-
     case 'model_windows':
       return modelWindows(parsed, deps);
 

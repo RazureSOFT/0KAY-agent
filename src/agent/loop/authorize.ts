@@ -39,7 +39,7 @@
 // was refused; and running the judge before the rules spends a model call to
 // ask what a saved rule already answered.
 
-import type { AuditEntry, GuardDecision, GuardRule } from '../guard.js';
+import type { AuditInput, GuardDecision, GuardRule } from '../guard.js';
 import { evaluateRules, platformBlock, summarizeCall } from '../guard.js';
 import type { JudgeVerdict } from '../judge.js';
 import { resolveRole, roleAllowsTool } from '../roles.js';
@@ -112,7 +112,7 @@ export interface AuthorizeDeps {
   /** `context.options` — `read_only_tools` and `agent_role` both live here. */
   options: Record<string, string>;
   guardRules: GuardRule[];
-  audit: { record(entry: AuditEntry): void };
+  audit: { record(entry: AuditInput): string };
   /** Plugins, before approval. May refuse or rewrite the arguments. */
   extensions?: {
     beforeToolCall(input: { tool: string; args: Record<string, any>; cwd: string }): Promise<{ block?: string; args?: Record<string, any> }>;
@@ -146,7 +146,13 @@ export interface AuthorizeDeps {
 /** Either a refusal with the reason the model sees, or the arguments to run. */
 export type Authorization =
   | { allow: false; error: string }
-  | { allow: true; args: Record<string, any> };
+  /**
+   * `auditId` names the audit entry this decision wrote, so the caller can
+   * report what the call then did. Handing it forward is what makes the join
+   * exact: the alternative is matching on tool name and timestamp, which is a
+   * guess as soon as the same tool runs twice.
+   */
+  | { allow: true; args: Record<string, any>; auditId?: string };
 
 export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorization> {
   const { tool } = deps;
@@ -258,12 +264,14 @@ export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorizat
   }
 
   // 8. The audit entry, after the gate: it describes what will run, including
-  //    the fact that a human approved it.
-  deps.audit.record({
+  //    the fact that a human approved it. Its id goes back to the caller, which
+  //    reports the outcome once the tool has run — a decision that stops at
+  //    "allowed" answers only half the question an operator asks later.
+  const auditId = deps.audit.record({
     at: Date.now(), tool, verdict: 'allow',
     reason: decision.reason, rule: decision.rule,
     summary: summarizeCall(tool, args),
   });
 
-  return { allow: true, args };
+  return { allow: true, args, auditId };
 }

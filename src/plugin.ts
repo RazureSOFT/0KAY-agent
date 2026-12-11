@@ -413,7 +413,7 @@ async function registerWithCore(proto: any): Promise<string | null> {
             type: 'text',
             label: '拦截规则（JSON）',
             defaultValue: '',
-            help: '在审批之前生效的规则，让你一次决定、长期执行，不必每次点确认。JSON 数组，每项形如 {"name":"禁止删库","tool":"bash","contains":"rm -rf","verdict":"block","reason":"不允许"}。\\n\\n**规则不会硬编码进代码** —— 内置的"危险命令表"是谁也看不到、无法反对、也无法修改的策略，而且对某些人永远是错的。所以默认是空的，也就是"照旧弹审批"。\\n\\ntool 支持 * 通配；contains 是子串匹配（写 rm -rf 就够，不必写正则）；pathEndsWith 匹配路径结尾（例如 .env）。\\n\\nverdict 有三种：**block** 直接拒绝，**ask** 强制弹审批（哪怕这个工具已经在「总是允许」里），**allow** 表示你已经同意，跳过审批。三者都可选填 priority（数字，越大越优先）；同优先级时 block 先于 ask 先于 allow，所以不带 priority 的老规则行为不变。要"整体放行 bash、但 rm -rf 必须问我"，就给那条 ask 规则一个更高的 priority。\\n\\n每次调用都会记进审计轨迹，可在 /api/agent/audit 查看。',
+            help: '在审批之前生效的规则，让你一次决定、长期执行，不必每次点确认。JSON 数组，每项形如 {"name":"禁止删库","tool":"bash","contains":"rm -rf","verdict":"block","reason":"不允许"}。\\n\\n**规则不会硬编码进代码** —— 内置的"危险命令表"是谁也看不到、无法反对、也无法修改的策略，而且对某些人永远是错的。所以默认是空的，也就是"照旧弹审批"。\\n\\ntool 支持 * 通配；contains 是子串匹配（写 rm -rf 就够，不必写正则）；pathEndsWith 匹配路径结尾（例如 .env）。\\n\\nverdict 有三种：**block** 直接拒绝，**ask** 强制弹审批（哪怕这个工具已经在「总是允许」里），**allow** 表示你已经同意，跳过审批。三者都可选填 priority（数字，越大越优先）；同优先级时 block 先于 ask 先于 allow，所以不带 priority 的老规则行为不变。要"整体放行 bash、但 rm -rf 必须问我"，就给那条 ask 规则一个更高的 priority。\\n\\n每次调用都会记进审计轨迹：谁放行的、依据哪条规则、以及之后成功与否（取消的记为"未知"，不冒充失败）。',
           },
           {
             key: 'judge_enabled',

@@ -2315,7 +2315,26 @@ export class Agent {
         rewritten: { by: rewrite.plugin, raw: original },
       };
     }, undefined, serializeToolArgs(args)));
-    return call();
+    // The audit entry said what was allowed; this says what it then did. An
+    // entry that stops at "allow" answers only half of "who let that run, and
+    // did it work", and the other half is what an operator asks an hour later.
+    //
+    // A cancellation is `unknown`, not `failed`: the call was interrupted
+    // mid-flight, so whether its side effect landed is genuinely not known, and
+    // recording it as a failure would be inventing an outcome.
+    try {
+      const result = await call();
+      if (authorization.auditId) {
+        this.audit.complete(authorization.auditId, result?.success === false ? 'failed' : 'succeeded');
+      }
+      return result;
+    } catch (error: any) {
+      if (authorization.auditId) {
+        const cancelled = error?.name === 'AbortError' || /cancelled|canceled/i.test(String(error?.message || ''));
+        this.audit.complete(authorization.auditId, cancelled ? 'unknown' : 'failed');
+      }
+      throw error;
+    }
   }
 
   /**
@@ -2680,6 +2699,7 @@ export class Agent {
     const systemResult = await systemRoute(tool, parsed, {
       stateKey,
       approvals: this.approvals,
+      audit: this.audit,
       settings: {
         model_id: this.settings.model_id,
         context_window: this.settings.context_window,

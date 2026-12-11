@@ -23,7 +23,13 @@ function deps(over: Partial<AuthorizeDeps> = {}): AuthorizeDeps & { entries: Aud
     cwd: '/repo',
     options: {},
     guardRules: [],
-    audit: { record: (entry) => { entries.push(entry) } },
+    audit: {
+      record: (entry) => {
+        const id = entry.id || `test_${entries.length + 1}`
+        entries.push({ ...entry, id })
+        return id
+      },
+    },
     fullAccessGranted: () => true,
     autoApproved: () => true,
     revealGroup: () => {},
@@ -88,6 +94,14 @@ test('an allowed call is recorded after the gate, with the arguments it will run
   assert.equal(d.entries.length, 1)
   assert.equal(d.entries[0].verdict, 'allow')
   assert.match(d.entries[0].summary, /ls -la/)
+})
+
+test('an allowed call hands back the id of the entry it wrote', async () => {
+  // The caller reports the outcome against this id. Matching on tool name and
+  // timestamp instead would be a guess as soon as the same tool ran twice.
+  const d = deps()
+  const outcome = await authorizeToolCall(d)
+  assert.equal((outcome as any).auditId, d.entries[0].id)
 })
 
 test('a plugin refusal spares the user the approval prompt', async () => {
