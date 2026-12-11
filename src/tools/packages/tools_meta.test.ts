@@ -35,11 +35,15 @@ test('list shows every group and which are loaded', async () => {
   assert.equal(result.success, true, result.error)
   const groups = result.data.groups
   assert.ok(groups.length >= 7)
-  const analysis = groups.find((group: any) => group.group === 'analysis')
-  // Loaded from the start: the reverse-engineering tools are the headline
-  // capability, and an opt-in group nobody loads is a capability nobody finds.
-  assert.equal(analysis.loaded, true)
-  assert.ok(analysis.tools.includes('pentest'))
+  const re = groups.find((group: any) => group.group === 're')
+  // Loaded from the start: binary analysis is the headline capability, and an
+  // opt-in group nobody loads is a capability nobody finds.
+  assert.equal(re.loaded, true)
+  assert.ok(re.tools.includes('binary_analyze'))
+  // The assessment tools are listed, and not loaded until an assessment asks.
+  const assessment = groups.find((group: any) => group.group === 'assessment')
+  assert.equal(assessment.loaded, false)
+  assert.ok(assessment.tools.includes('pentest'))
   const core = groups.find((group: any) => group.group === 'core')
   assert.equal(core.loaded, true)
 })
@@ -47,11 +51,11 @@ test('list shows every group and which are loaded', async () => {
 test('load flips a group on', async () => {
   const tool = new ToolsTool()
   const ctx = context()
-  const result = await tool.execute({ action: 'load', group: 'analysis' }, ctx)
+  const result = await tool.execute({ action: 'load', group: 'assessment' }, ctx)
   assert.equal(result.success, true, result.error)
   assert.equal(result.data.loaded, true)
-  const analysis = result.data.groups.find((group: any) => group.group === 'analysis')
-  assert.equal(analysis.loaded, true)
+  const assessment = result.data.groups.find((group: any) => group.group === 'assessment')
+  assert.equal(assessment.loaded, true)
 })
 
 test('an unknown group is an error, not a silent no-op', async () => {

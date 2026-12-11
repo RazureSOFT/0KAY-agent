@@ -40,10 +40,39 @@ export const TOOL_GROUPS: Record<string, ToolGroup> = {
     hint: 'writing .docx / .md / .pptx',
     tools: ['document', 'slides'],
   },
-  analysis: {
-    label: 'analysis',
-    hint: 'static binary analysis, built-in disassembly and control-flow graphs, web assessment, PoC validation, recon graphs, background assessment tasks, diagrams, workspace architecture maps',
-    tools: ['reverse_engineer', 'binary_analyze', 'pentest', 'diagram', 'architecture', 'screenshot_to_code', 'recon_graph', 'validate_finding', 'http_request', 'vuln_kb', 'osint', 'deep_scan', 'assessments', 'finding_retest', 'exploit_runtime'],
+  /**
+   * Static analysis of binaries: the headline capability, and the only part of
+   * the old `analysis` group that rides on every request.
+   *
+   * The group used to hold fifteen tools and 25.8k characters of schema — 56%
+   * of everything sent on a call, paid on a turn that says "rename this
+   * variable". Most of it was assessment material (pentest, deep_scan,
+   * assessments, recon_graph), which is a *feature* of this system rather than
+   * its baseline, and the rest was diagrams and screenshot-to-code. All of it
+   * stays reachable: the group index names every tool, and calling one by name
+   * loads its group on the way through.
+   */
+  re: {
+    label: 'binary analysis',
+    hint: 'static analysis of executables: disassembly, control-flow graphs, symbol recovery, pseudo-C',
+    tools: ['reverse_engineer', 'binary_analyze'],
+  },
+  /**
+   * Web assessment: the pentest workflow and the tools that support it.
+   *
+   * Deferred, but not for the reason the other deferred groups are: this one is
+   * pre-loaded per task by `looksLikeAssessment`, so an assessment starts with
+   * everything visible. What it must not do is charge a coding turn for it.
+   */
+  assessment: {
+    label: 'assessment',
+    hint: 'web assessment: pentest workflow, deep scan, background assessment tasks, PoC validation, retests, raw HTTP, vulnerability knowledge, OSINT',
+    tools: ['pentest', 'deep_scan', 'assessments', 'validate_finding', 'finding_retest', 'http_request', 'vuln_kb', 'exploit_runtime', 'osint', 'recon_graph'],
+  },
+  visual: {
+    label: 'visual',
+    hint: 'diagrams, workspace architecture maps, turning a screenshot into a page',
+    tools: ['diagram', 'architecture', 'screenshot_to_code'],
   },
   assessmentRuntime: {
     label: 'assessment runtime',
@@ -81,12 +110,16 @@ export const TOOL_GROUPS: Record<string, ToolGroup> = {
 /**
  * Groups every task starts with.
  *
- * `analysis` is here because the reverse-engineering tools are this system's
- * headline capability: leaving them behind an opt-in load meant the tools
- * existed, the model was told about the group, and nobody could find them. The
- * cost is prompt length, and it is the right trade.
+ * `re` is here because binary analysis is this system's headline capability:
+ * leaving it behind an opt-in load meant the tools existed, the model was told
+ * about the group, and nobody could find them. The cost is prompt length, and it
+ * is the right trade for the two tools that do the work.
+ *
+ * The pentest and diagram tools used to ride along in the same group. They do
+ * not, and the distinction is the same one: a capability worth naming in the
+ * index is not the same as a capability worth paying for on every call.
  */
-export const ALWAYS_LOADED = ['core', 'agent', 'analysis']
+export const ALWAYS_LOADED = ['core', 'agent', 're']
 
 const BY_TOOL = new Map<string, string>()
 for (const [group, definition] of Object.entries(TOOL_GROUPS)) {
@@ -130,8 +163,12 @@ export function isAlwaysLoaded(tool: string): boolean {
  * by `looksLikeAssessment` instead. A model that needs them on a task the test
  * missed can still call any of them by name — the call path loads the group on
  * the way through — so a false negative costs a round trip, not the capability.
+ *
+ * `assessment` belongs here for the same reason and with the same failure mode:
+ * the pentest tools are what an assessment starts from, and they are the largest
+ * block of schema this system owns.
  */
-export const ASSESSMENT_GROUPS = ['reconOps', 'assessmentRuntime']
+export const ASSESSMENT_GROUPS = ['assessment', 'reconOps', 'assessmentRuntime']
 
 /**
  * Does this request look like a security assessment?

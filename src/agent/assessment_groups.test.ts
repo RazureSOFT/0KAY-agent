@@ -41,7 +41,7 @@ test('an assessment prompt has the graph tools visible from turn one', () => {
   assert.equal(visible('graph_overview'), false, 'deferred by default')
 
   const loaded = agent.seedGroups(taskId, '对 example.com 做一次渗透测试，先收集子域')
-  assert.deepEqual(loaded, ['reconOps', 'assessmentRuntime'])
+  assert.deepEqual(loaded, ['assessment', 'reconOps', 'assessmentRuntime'])
 
   const after = agent.toolVisible(taskId)
   for (const tool of ['graph_overview', 'record_fact', 'add_intent', 'prove_goal']) {
@@ -51,6 +51,10 @@ test('an assessment prompt has the graph tools visible from turn one', () => {
   // runs, not only when it starts.
   assert.equal(after('traffic_log'), true)
   assert.equal(after('assessment_report'), true)
+  // The pentest tools are part of this, not of the always-loaded set: an
+  // assessment must not have to discover its own entry point.
+  assert.equal(after('pentest'), true)
+  assert.equal(after('deep_scan'), true)
 })
 
 test('a coding prompt pays for none of it', () => {
@@ -61,16 +65,19 @@ test('a coding prompt pays for none of it', () => {
   const visible = agent.toolVisible(taskId)
   assert.equal(visible('graph_overview'), false)
   assert.equal(visible('traffic_log'), false)
-  // The core set is unaffected either way.
+  assert.equal(visible('pentest'), false)
+  assert.equal(visible('assessments'), false)
+  // The core set is unaffected either way, and so is binary analysis.
   assert.equal(visible('read'), true)
   assert.equal(visible('bash'), true)
+  assert.equal(visible('binary_analyze'), true)
 })
 
 test('seeding twice is harmless', () => {
   const agent = fresh()
   const taskId = 'task-twice'
-  assert.deepEqual(agent.seedGroups(taskId, 'recon the target'), ['reconOps', 'assessmentRuntime'])
-  assert.deepEqual(agent.seedGroups(taskId, 'recon the target'), ['reconOps', 'assessmentRuntime'])
+  assert.deepEqual(agent.seedGroups(taskId, 'recon the target'), ['assessment', 'reconOps', 'assessmentRuntime'])
+  assert.deepEqual(agent.seedGroups(taskId, 'recon the target'), ['assessment', 'reconOps', 'assessmentRuntime'])
   assert.equal(agent.toolVisible(taskId)('graph_overview'), true)
 })
 

@@ -35,12 +35,19 @@ test('core, agent and analysis ride along; the rest do not', () => {
   assert.equal(isAlwaysLoaded('read'), true)
   assert.equal(isAlwaysLoaded('bash'), true)
   assert.equal(isAlwaysLoaded('subagent'), true)
-  // The reverse-engineering tools are the headline capability. Behind an opt-in
-  // load they existed, were described, and were never found.
-  assert.equal(isAlwaysLoaded('pentest'), true)
+  // Binary analysis is the headline capability. Behind an opt-in load the tools
+  // existed, were described, and were never found.
   assert.equal(isAlwaysLoaded('binary_analyze'), true)
+  assert.equal(isAlwaysLoaded('reverse_engineer'), true)
+  // The assessment tools are the same kind of capability but a different
+  // frequency: they are what an assessment starts from, and 56% of the schema a
+  // rename task used to pay for. They stay named in the index and are loaded per
+  // task, so this is about who pays, not about what exists.
+  assert.equal(isAlwaysLoaded('pentest'), false)
+  assert.equal(isAlwaysLoaded('assessments'), false)
+  assert.equal(isAlwaysLoaded('diagram'), false)
   assert.equal(isAlwaysLoaded('evolve_begin'), false)
-  assert.deepEqual(ALWAYS_LOADED, ['core', 'agent', 'analysis'])
+  assert.deepEqual(ALWAYS_LOADED, ['core', 'agent', 're'])
 })
 
 test('an ungrouped tool stays visible rather than disappearing', () => {
@@ -49,8 +56,8 @@ test('an ungrouped tool stays visible rather than disappearing', () => {
 })
 
 test('groupsFor maps tool names to the groups they need', () => {
-  assert.deepEqual(groupsFor(['pentest', 'diagram']), ['analysis'])
-  assert.deepEqual(groupsFor(['pentest', 'read', 'document']).sort(), ['analysis', 'core', 'docs'])
+  assert.deepEqual(groupsFor(['pentest', 'assessments']), ['assessment'])
+  assert.deepEqual(groupsFor(['pentest', 'read', 'document']).sort(), ['assessment', 'core', 'docs'])
   assert.deepEqual(groupsFor(['not-a-tool']), [])
 })
 
@@ -87,7 +94,7 @@ test('ordinary coding work does not look like an assessment', () => {
 test('the assessment groups are the ones an assessment actually needs', () => {
   // Loading these early is the difference between the graph workflow starting
   // on turn one and starting whenever the model gets around to it.
-  assert.deepEqual(ASSESSMENT_GROUPS, ['reconOps', 'assessmentRuntime'])
+  assert.deepEqual(ASSESSMENT_GROUPS, ['assessment', 'reconOps', 'assessmentRuntime'])
   for (const group of ASSESSMENT_GROUPS) {
     assert.ok(TOOL_GROUPS[group], `${group} is not in the catalogue`)
     assert.equal(ALWAYS_LOADED.includes(group), false, `${group} should be per task, not always loaded`)
