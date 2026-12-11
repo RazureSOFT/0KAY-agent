@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { cancelCause } from './cancel.js'
 
 // Sub-agents: children the model can start, watch and kill.
 //
@@ -115,7 +116,9 @@ export class SubAgentRegistry implements SubAgentRunner {
   cancel(id: string): boolean {
     const controller = this.aborts.get(id)
     if (!controller) return false
-    controller.abort()
+    // Named, so the child's own note says the parent stopped it rather than
+    // leaving "cancelled" to be read as a crash.
+    controller.abort(cancelCause('subagent_cancelled'))
     const record = this.records.get(id)
     if (record && record.status === 'running') record.status = 'cancelled'
     return true

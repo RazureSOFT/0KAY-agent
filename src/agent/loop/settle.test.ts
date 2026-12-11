@@ -147,3 +147,15 @@ test('an empty answer is not also told it was truncated', async () => {
   assert.ok(!/truncated by the model's output limit/.test(result), result);
   assert.match(result, /No answer text/);
 });
+
+test('a cancelled turn says who cancelled it', async () => {
+  // "It was cancelled" without the cause is the same sentence whether the
+  // operator paused, deleted the task or the process is shutting down — and the
+  // next thing to do differs in all three.
+  const result = await settleTurn(deps({
+    result: '',
+    stop: 'aborted',
+    abortReason: 'The task was paused. The direction returns to the frontier.',
+  }));
+  assert.match(result, /cancelled: The task was paused/);
+});

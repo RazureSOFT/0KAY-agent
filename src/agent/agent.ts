@@ -20,6 +20,7 @@ import { prepareCall } from './loop/call.js';
 import { composeStep } from './loop/step.js';
 import { iterateStep, type IterateDeps } from './loop/iterate.js';
 import { observeSteps } from './loop/observe.js';
+import { describeCancel } from './cancel.js';
 import { runLoop } from './loop/run.js';
 import type { StopReason } from './loop/terminal.js';
 import { COMPACTION_SCHEMA_PROMPT, SUMMARY_MARKER, chunkPrompt, existingSummary, planFold, prepareChunks, renderChunk } from './loop/compact.js';
@@ -1341,6 +1342,11 @@ export class Agent {
       humanTakeover,
       stop,
       budget,
+      // Only meaningful when the loop ended on an abort, and read from the
+      // signal rather than from the thrown error: the loop returns a stop
+      // reason instead of throwing, so the signal is the only thing left that
+      // remembers who cancelled.
+      ...(stop === 'aborted' ? { abortReason: describeCancel(context.signal)?.text } : {}),
       // Facts for the note that replaces an empty answer. Read from the
       // supervisor rather than recomputed: it already counts calls, mutations
       // and refusals, and a second count would be a second answer.

@@ -42,6 +42,14 @@ export interface SettleTurnDeps {
   /** The budget that was hit, when `stop === 'budget'`. */
   budget?: number;
   /**
+   * Why the run was cancelled, when `stop === 'aborted'`.
+   *
+   * A string rather than the signal: the settle stage runs after the loop, and
+   * by then the useful thing is what the cancelling site said, not a live
+   * `AbortSignal` whose reason nobody will read again.
+   */
+  abortReason?: string;
+  /**
    * The supervisor's counts, for the note that replaces an empty answer.
    *
    * Passed in rather than read from `report()` inside this module because
@@ -160,6 +168,7 @@ export async function settleTurn(deps: SettleTurnDeps): Promise<string> {
     result = explainEmptyAnswer({
       stop: deps.stop,
       budget: deps.budget,
+      abortReason: deps.abortReason,
       toolCalls: deps.delivery.toolCalls,
       mutations: deps.delivery.mutations,
       refusals: deps.delivery.refusals,

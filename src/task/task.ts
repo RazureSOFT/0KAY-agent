@@ -16,6 +16,8 @@ export interface TaskManagerConfig {
   maxConcurrentTasks: number;
 }
 
+import { cancelCause } from '../agent/cancel.js';
+
 export class TaskManager {
   private tasks: Map<string, Task> = new Map();
   private config: TaskManagerConfig;
@@ -133,7 +135,7 @@ export class TaskManager {
 
     if (task.state === 'PENDING' || task.state === 'RUNNING') {
       task.state = 'CANCELLED';
-      this.controllers.get(id)?.abort(new Error('Task cancelled'));
+      this.controllers.get(id)?.abort(cancelCause('task_cancelled'));
       for (const child of this.tasks.values()) {
         if (child.id.startsWith(`${id}:sub:`)) this.cancelTask(child.id);
       }

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { cancelCause } from '../../agent/cancel.js'
 import { ReconGraph } from './graph.js'
 import type { ExplorationNode } from './graph.js'
 import { Plan } from './plan.js'
@@ -666,7 +667,7 @@ export class AssessmentManager {
       const run = this.runs.get(id)
       if (!run) throw new Error('assessment is not running')
       this.pauseRequested.add(id)
-      run.controller.abort()
+      run.controller.abort(cancelCause('task_paused'))
     } else if (action === 'restart') {
       // A finished, cancelled or failed task could only be replaced by creating a
       // new one and retyping everything. Restarting keeps the objective, scope,
@@ -727,7 +728,7 @@ export class AssessmentManager {
       const run = this.runs.get(id)
       if (run) {
         this.cancelRequested.add(id)
-        run.controller.abort()
+        run.controller.abort(cancelCause('task_cancelled'))
       } else if (state.status === 'paused' || state.status === 'running') {
         state.status = 'cancelled'
         state.endedAt = new Date().toISOString()
