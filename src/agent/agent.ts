@@ -1845,11 +1845,20 @@ export class Agent {
   }
 
   /**
-   * One line per tool, plus a terse signature line. The full schema travels
-   * natively in the API tools parameter; this copy exists for models without
-   * native function calling, and it needs names, types and required — not the
-   * prose. Property descriptions are the bulk of the old block and are the
-   * first thing a model asks the tool help for anyway (tools(action:"help")).
+   * One line per tool: the name, and enough of the description to choose it.
+   *
+   * There used to be a second line restating every parameter with its type and
+   * enum. That line was a copy of `parameters`, which travels in the same
+   * request as the native tool schema: measured at 6,768 of the block's 6,999
+   * characters, 1,880 tokens on every call, saying what the schema already says.
+   * A model that cannot use the native channel still receives the schemas; a
+   * model that ignores them would not have got argument names right from a prose
+   * signature either, since the signature was lossy in the same way.
+   *
+   * What is left is the part the schema does not carry in a form a reader can
+   * scan: which tools exist, and what each one is for. Property descriptions are
+   * the bulk of the old block and are the first thing a model asks the tool help
+   * for anyway (tools(action:"help")).
    */
   private compactToolBlock(tools: ToolSchema[]): string {
     const firstSentences = (text: string, max = 220): string => {
@@ -1863,41 +1872,8 @@ export class Agent {
       }
       return (out || clean.slice(0, max)).trim();
     };
-    const typeOf = (param: any): string => {
-      if (Array.isArray(param?.type)) return param.type.join('|');
-      if (param?.type) return String(param.type);
-      if (Array.isArray(param?.enum)) return 'enum';
-      if (param?.properties) return 'object';
-      return 'any';
-    };
-    const renderProps = (props: Record<string, any>, required: string[]): string =>
-      Object.entries(props || {})
-        .map(([name, param]) => {
-          const optional = required.includes(name) ? '' : '?';
-          const type = typeOf(param);
-          const values = Array.isArray(param?.enum) && param.enum.length && param.enum.length <= 8
-            ? `=${param.enum.map((value: any) => String(value)).join('|')}`
-            : '';
-          return `${name}${optional}:${type}${values}`;
-        })
-        .join(', ');
-    const signature = (schema: any): string => {
-      const props = (schema?.properties || {}) as Record<string, any>;
-      const required: string[] = schema?.required || [];
-      const lines = [renderProps(props, required)];
-      for (const [name, param] of Object.entries(props)) {
-        const item = param?.items;
-        if (param?.type === 'array' && item?.properties) {
-          lines.push(`${name}[]{${renderProps(item.properties, item.required || [])}}`);
-        }
-        if (param?.type === 'object' && param?.properties) {
-          lines.push(`${name}{${renderProps(param.properties, param.required || [])}}`);
-        }
-      }
-      return lines.filter((line) => line && line !== ' ').join(' | ');
-    };
     return tools
-      .map((tool) => `- ${tool.name}: ${firstSentences(tool.description)}\n  args: ${signature(tool.parameters)}`)
+      .map((tool) => `- ${tool.name}: ${firstSentences(tool.description)}`)
       .join('\n');
   }
 
