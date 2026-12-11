@@ -52,6 +52,22 @@ export interface LlmRequest {
 
 export type LlmCaller = (request: LlmRequest) => Promise<string | null>;
 
+/**
+ * One step a run performed: the tool, what it was asked, what came back.
+ *
+ * Defined here rather than next to the observer because three separate places
+ * have to agree on the shape — the observer that produces it, the runner that
+ * returns it, and the worker that merges it into a trace. A second copy would
+ * drift, and the drift would be invisible: a field renamed on one side reads as
+ * an empty string on the other.
+ */
+export interface ObservedStep {
+  tool: string;
+  action: string;
+  detail: string;
+  ok: boolean;
+}
+
 export interface ToolContext {
   cwd: string;
   taskId: string;
@@ -59,6 +75,26 @@ export interface ToolContext {
   agentType: string;
   todo?: TodoItem[];
   runSubAgent?: (prompt: string, agentType?: string) => Promise<string>;
+  /**
+   * The same run, plus the steps it performed.
+   *
+   * `runSubAgent` returns the final text, so a caller that wants a trace has to
+   * ask the model to describe its own steps — a request, not a record. This
+   * variant reads the run's event stream instead, so the trace survives a model
+   * that forgot to summarise. Absent means "no tap available"; callers fall back
+   * to the plain runner.
+   *
+   * The optional `overrides` are the same overlay `runSubAgentWith` applies, on
+   * purpose: a traced run must not lose the task's permission mode, or the
+   * trace would be of a run that asked for approval the task had already
+   * settled. One entry point with an overlay rather than two more that differ
+   * only in whether the tap is attached.
+   */
+  runSubAgentTraced?: (
+    prompt: string,
+    agentType?: string,
+    overrides?: Record<string, string>,
+  ) => Promise<{ text: string; steps: ObservedStep[] }>;
   /**
    * The same runner, with options overlaid for this call.
    *

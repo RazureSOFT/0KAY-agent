@@ -78,7 +78,7 @@ export interface IterateDeps {
     checkpoint?(): { tool: string; count: number; level: 1 | 2; directive: string } | null
   }
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult
-  emitToolEvent(name: string, rawArgs: string, result: ToolResult, at: number): void
+  emitToolEvent(name: string, rawArgs: string, result: ToolResult, at: number, callId?: string): void
   gateFinish(output: string, supervisor: any): { blocked: boolean; message: string }
   runGate(output: string, toolCallId: string): Promise<{ pass: boolean; exhausted: boolean; payload: Record<string, any> }>
   takeoverMessage(payload: Record<string, any>, output: string): string
@@ -203,7 +203,7 @@ export async function iterateStep(deps: IterateDeps): Promise<IterateOutcome> {
     toolResult.rewritten ? { rawOutput: toolResult.rewritten.raw, by: toolResult.rewritten.by } : undefined,
     outcomeText(toolResult),
   )
-  deps.emitToolEvent(toolCall.name, args, toolResult, Date.now())
+  deps.emitToolEvent(toolCall.name, args, toolResult, Date.now(), callId)
   deps.record({
     role: 'assistant',
     content: text,

@@ -3,6 +3,7 @@ import type { Plan } from './plan.js'
 import { reviewPlan, type ReviewResult } from './review.js'
 import type { Situation } from './engine.js'
 import type { ReconGraph } from './graph.js'
+import type { ObservedStep } from '../../tools/types.js'
 
 // The model side of the RECON loop, shared by the synchronous deep_scan tool and
 // the background assessment tasks: one goals phase, one planner factory, one
@@ -269,6 +270,24 @@ export interface LoopRequest {
 export interface LoopRuntime {
   llm: (request: LoopRequest) => Promise<string | null>
   subagent?: (prompt: string, agentType?: string) => Promise<string>
+  /**
+   * The same runner, with the steps the run actually performed.
+   *
+   * Preferred over `subagent` when present, because the trace a worker returns
+   * otherwise comes from asking the model to list its own tool calls at the end
+   * of the run. That request is answered most of the time and ignored exactly
+   * when the run was long, truncated, or interrupted — which is the run the
+   * planner most needs to read before deciding whether to re-dispatch.
+   *
+   * `overrides` is the same overlay `subagentWith` takes. A traced run must not
+   * lose the task's permission mode, or the trace would describe a run that
+   * asked for approval the task had already settled.
+   */
+  subagentTraced?: (
+    prompt: string,
+    agentType?: string,
+    overrides?: Record<string, string>,
+  ) => Promise<{ text: string; steps: ObservedStep[] }>
   /** The same runner with options overlaid; a task passes its permission mode here. */
   subagentWith?: (prompt: string, agentType: string | undefined, options: Record<string, string>) => Promise<string>
 }
@@ -557,6 +576,30 @@ export function makeWorker(runtime: LoopRuntime, loop: LoopContext): Worker {
       ? (prompt: string, agentType?: string) =>
           runtime.subagentWith!(prompt, agentType, { permission_mode: loop.permissionMode! })
       : runtime.subagent
+    // The traced runner first: its steps are a record of what ran, and the
+    // model's own list is a recollection. When the tap produced anything, the
+    // echo's tool entries are dropped — they are the same calls described a
+    // second time, and a trace that counts every probe twice reads as twice the
+    // work. What survives from the echo is the narration (`tool: 'step'`), which
+    // is a step the tap cannot see: no tool ran, and the worker still concluded
+    // something the planner has to act on.
+    if (runtime.subagentTraced) {
+      try {
+        const run = await runtime.subagentTraced(
+          subagentBrief,
+          undefined,
+          loop.permissionMode ? { permission_mode: loop.permissionMode } : undefined,
+        )
+        const result = parse(run.text)
+        if (run.steps.length) {
+          const narration = (result.steps || []).filter((step) => step.tool === 'step')
+          return { ...result, steps: [...run.steps, ...narration] }
+        }
+        return result
+      } catch (error: any) {
+        return { note: `worker failed: ${error?.message || error}` }
+      }
+    }
     if (runner) {
       try {
         return parse(await runner(subagentBrief))

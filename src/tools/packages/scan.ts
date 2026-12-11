@@ -66,7 +66,13 @@ export class DeepScanTool extends Tool {
     const scopeValues = [...new Set([...priorScope, ...targets])]
     graph.setScope(scopeValues)
 
-    const runtime = { llm: context.llm, subagent: context.runSubAgent }
+    const runtime = {
+      llm: context.llm,
+      subagent: context.runSubAgent,
+      // The synchronous scan gets the same trace tap as a background task, so
+      // its steps do not depend on the worker remembering to list them.
+      ...(context.runSubAgentTraced ? { subagentTraced: context.runSubAgentTraced } : {}),
+    }
     const loop = { objective, scopeLine: `Scope (never leave it): ${scopeValues.join(', ')}`, constraints: [] as string[], fallbackAssets: targets, graph }
     const { goalIds, constraints } = await plantGoals(runtime, graph, { objective, targets })
     loop.constraints = constraints

@@ -19,6 +19,7 @@ import { streamAssistant } from './loop/stream.js';
 import { prepareCall } from './loop/call.js';
 import { composeStep } from './loop/step.js';
 import { iterateStep, type IterateDeps } from './loop/iterate.js';
+import { observeSteps } from './loop/observe.js';
 import { runLoop } from './loop/run.js';
 import type { StopReason } from './loop/terminal.js';
 import { COMPACTION_SCHEMA_PROMPT, SUMMARY_MARKER, chunkPrompt, existingSummary, planFold, prepareChunks, renderChunk } from './loop/compact.js';
@@ -1967,7 +1968,7 @@ export class Agent {
   }
 
   /** Tool results on the event bus, so the UI can show COT and steps live. */
-  private emitToolEvent(context: AgentContext, name: string, rawArgs: string, result: import('../tools/types.js').ToolResult, at: number): void {
+  private emitToolEvent(context: AgentContext, name: string, rawArgs: string, result: import('../tools/types.js').ToolResult, at: number, callId?: string): void {
     agentEvents.emit({
       type: 'tool.result',
       taskId: context.taskId,
@@ -1975,6 +1976,9 @@ export class Agent {
       at,
       data: {
         tool: name,
+        // The pairing id: a listener that saw the announcement can fill in its
+        // own entry instead of appending a second one for the same call.
+        callId: callId || '',
         ok: result.success !== false,
         error: result.error || '',
         args: String(rawArgs || '').slice(0, 1200),
@@ -2360,6 +2364,19 @@ export class Agent {
         rewritten: { by: rewrite.plugin, raw: original },
       };
     }, undefined, serializeToolArgs(args)));
+    // The call is announced before it runs, and this is the only place that
+    // knows both the id and the moment. `tool.result` alone is not enough to
+    // reconstruct a run: a call that never returns — cancelled, or killed with
+    // the process — leaves no result, and a trace built only from results would
+    // report that the agent never tried. `authorize` has already said yes, so an
+    // announcement here means the tool really was invoked.
+    agentEvents.emit({
+      type: 'tool.called',
+      taskId: context.taskId,
+      sessionId: context.sessionId,
+      at: Date.now(),
+      data: { tool: toolCall.name, callId: toolCall.id, args: String(toolCall.arguments || '').slice(0, 1200) },
+    });
     // The audit entry said what was allowed; this says what it then did. An
     // entry that stops at "allow" answers only half of "who let that run, and
     // did it work", and the other half is what an operator asks an hour later.
@@ -2489,7 +2506,7 @@ export class Agent {
       record: (message) => recordMessage(context.history, context.log!, message),
       supervisor,
       desktopResult: (tool, toolResult, images) => this.desktopResult(tool, toolResult, images),
-      emitToolEvent: (name, rawArgs, toolResult, at) => this.emitToolEvent(context, name, rawArgs, toolResult, at),
+      emitToolEvent: (name, rawArgs, toolResult, at, callId) => this.emitToolEvent(context, name, rawArgs, toolResult, at, callId),
       gateFinish: (output) => this.gateFinish(output, supervisor),
       runGate: (output, toolCallId) => this.runGate(context, gate, supervisor, output, toolCallId),
       takeoverMessage: (payload, output) => this.takeoverMessage(payload, output),
@@ -2553,7 +2570,7 @@ export class Agent {
    */
   private subAgentSurface(context: AgentContext, agentType: string, depth: number) {
     if (depth >= 2 || context.options.no_subagents === '1') {
-      return { runSubAgent: undefined, runSubAgentWith: undefined, subagents: undefined };
+      return { runSubAgent: undefined, runSubAgentWith: undefined, runSubAgentTraced: undefined, subagents: undefined };
     }
     return {
       runSubAgent: async (subPrompt: string, subType?: string) => {
@@ -2561,6 +2578,27 @@ export class Agent {
         return this.recorder.run('subagent', subPrompt, context.taskId, context.sessionId,
           () => this.executeTaskInternal(subTaskId, subPrompt, subType || agentType, depth + 1, context.sessionId, childOptions(context.options)),
           subTaskId);
+      },
+      /**
+       * The same run, with the steps it performed.
+       *
+       * The subscription is keyed by the child's own task id, which is generated
+       * here — so two workers running in parallel never collect each other's
+       * steps, and the parent's own calls are excluded for free. That is the
+       * whole reason this lives at this layer rather than in the worker: only
+       * this function knows the id before the run starts.
+       */
+      runSubAgentTraced: async (subPrompt: string, subType?: string, overrides?: Record<string, string>) => {
+        const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
+        const observer = observeSteps(subTaskId);
+        try {
+          const text = await this.recorder.run('subagent', subPrompt, context.taskId, context.sessionId,
+            () => this.executeTaskInternal(subTaskId, subPrompt, subType || agentType, depth + 1, context.sessionId, childOptions({ ...context.options, ...(overrides || {}) })),
+            subTaskId);
+          return { text, steps: observer.steps() };
+        } finally {
+          observer.stop();
+        }
       },
       runSubAgentWith: async (subPrompt: string, subType: string | undefined, overrides: Record<string, string>) => {
         const subTaskId = `${context.taskId}:sub:${randomUUID()}`;
@@ -2830,6 +2868,26 @@ export class Agent {
         () => this.executeTaskInternal(`${directId}:sub:${randomUUID()}`, subPrompt, subType || this.settings.default_agent_type, 1, directId, {}),
         `${directId}:sub`,
       ),
+      // The panel's assessment start also runs its workers through this path, so
+      // the trace tap has to exist here too — otherwise a task started from the
+      // UI keeps depending on the model's own account of what it did.
+      runSubAgentTraced: async (subPrompt, subType, overrides) => {
+        const subTaskId = `${directId}:sub:${randomUUID()}`;
+        const observer = observeSteps(subTaskId);
+        try {
+          const text = await this.recorder.run(
+            'subagent', subPrompt, directId, 'direct',
+            // The direct path has no inherited options, so the overlay is the
+            // whole option set. Dropping it would start the run under defaults
+            // while the caller believed it had asked for something else.
+            () => this.executeTaskInternal(subTaskId, subPrompt, subType || this.settings.default_agent_type, 1, directId, { ...(overrides || {}) }),
+            subTaskId,
+          );
+          return { text, steps: observer.steps() };
+        } finally {
+          observer.stop();
+        }
+      },
     })
     if (!res.success) return { success: false, result: '', error: res.error || 'tool failed' }
     let result = ''

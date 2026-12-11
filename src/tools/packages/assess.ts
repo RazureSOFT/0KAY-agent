@@ -90,6 +90,9 @@ export class AssessmentsTool extends Tool {
       ...(context.runSubAgent
         ? {
             subagent: context.runSubAgent,
+            // Preferred by the worker when present: the trace comes from the
+            // run's own events instead of the model's summary of them.
+            ...(context.runSubAgentTraced ? { subagentTraced: context.runSubAgentTraced } : {}),
             ...(context.runSubAgentWith
               ? { subagentWith: (prompt: string, agentType: string | undefined, options: Record<string, string>) => context.runSubAgentWith!(prompt, agentType, options) }
               : {}),

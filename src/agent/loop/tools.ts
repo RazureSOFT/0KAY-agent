@@ -63,8 +63,8 @@ export interface ToolsStageDeps {
   };
   /** Folds a desktop screenshot into the next user message and strips the base64. */
   desktopResult(tool: string, result: ToolResult, images: MessagePart[]): ToolResult;
-  /** Reports the result on the event bus. */
-  emitToolEvent(name: string, rawArgs: string, result: ToolResult, at: number): void;
+  /** Reports the result on the event bus. `callId` pairs it with its announcement. */
+  emitToolEvent(name: string, rawArgs: string, result: ToolResult, at: number, callId?: string): void;
   /** Rule-based pre-check of a claimed finish. */
   gateFinish(output: string, supervisor: any): { blocked: boolean; message: string };
   /** The reviewer. Only called when the rules pass. */
@@ -157,7 +157,7 @@ export async function executeTools(
       // supervisor keeps only the classification, not this text.
       outcomeText(toolResult),
     );
-    deps.emitToolEvent(call.name, call.arguments, toolResult, Date.now());
+    deps.emitToolEvent(call.name, call.arguments, toolResult, Date.now(), call.id);
 
     if (call.name === 'intent' && toolResult.success && deps.addPolicyIntents) {
       const attempt = await deps.addPolicyIntents(toolResult);
