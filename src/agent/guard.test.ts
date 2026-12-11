@@ -8,6 +8,7 @@ import {
   platformBlock,
   ruleMatches,
   searchableText,
+  sortRules,
   summarizeCall,
   type GuardRule,
 } from './guard.js';
@@ -101,6 +102,63 @@ test('an allow rule is reported, so the audit entry has a reason', () => {
   assert.equal(decision.rule, 'trusted');
 });
 
+test('a decision says whether a rule spoke, not just what it concluded', () => {
+  // The LLM judge is the fallback for calls no rule covered, so it has to be
+  // able to tell "nobody decided" from "an operator decided yes". Both are
+  // `allow`, and treating them alike would re-open a settled decision.
+  const none = evaluateRules([], 'bash', { command: 'ls' });
+  assert.equal(none.verdict, 'allow');
+  assert.equal(none.matched, false);
+
+  const allowed = evaluateRules([rule({ name: 'trusted', verdict: 'allow' })], 'bash', { command: 'ls' });
+  assert.equal(allowed.verdict, 'allow');
+  assert.equal(allowed.matched, true, 'an allow rule is still a decision');
+});
+
+test('an ask rule keeps the prompt, and is not a block', () => {
+  const decision = evaluateRules([rule({ name: 'confirm-delete', contains: 'rm -rf', verdict: 'ask', reason: 'deleting is a person\'s call' })], 'bash', { command: 'rm -rf build' });
+  assert.equal(decision.verdict, 'ask');
+  assert.equal(decision.rule, 'confirm-delete');
+  assert.equal(decision.reason, 'deleting is a person\'s call');
+});
+
+test('an ask rule with no reason still names itself', () => {
+  const decision = evaluateRules([rule({ name: 'confirm', verdict: 'ask', reason: '' })], 'bash', {});
+  assert.equal(decision.verdict, 'ask');
+  assert.match(decision.reason, /confirm/);
+});
+
+test('priority outranks the action order, which is how a broad rule is softened', () => {
+  // The case this exists for: "auto-approve bash, but ask me about rm -rf".
+  // Without priorities the block/allow ordering is fixed and the second half of
+  // that sentence cannot be written.
+  const broad = rule({ name: 'bash-ok', tool: 'bash', verdict: 'allow' });
+  const carve = rule({ name: 'ask-rm', tool: 'bash', contains: 'rm -rf', verdict: 'ask', priority: 10 });
+  assert.equal(evaluateRules([broad, carve], 'bash', { command: 'rm -rf /' }).rule, 'ask-rm');
+  assert.equal(evaluateRules([carve, broad], 'bash', { command: 'rm -rf /' }).rule, 'ask-rm');
+  // Everything else still falls to the broad rule.
+  assert.equal(evaluateRules([broad, carve], 'bash', { command: 'ls' }).rule, 'bash-ok');
+});
+
+test('at equal priority the order is block, then ask, then allow', () => {
+  // This is what keeps saved rule files behaving exactly as they did before
+  // priorities existed: a block still beats an allow whatever the order.
+  const allow = rule({ name: 'a', contains: 'x', verdict: 'allow' });
+  const ask = rule({ name: 's', contains: 'x', verdict: 'ask' });
+  const block = rule({ name: 'b', contains: 'x', verdict: 'block' });
+  assert.deepEqual(sortRules([allow, ask, block]).map((r) => r.name), ['b', 's', 'a']);
+  assert.deepEqual(sortRules([block, ask, allow]).map((r) => r.name), ['b', 's', 'a']);
+  // Ties beyond that keep the operator's own order, so "the first block wins"
+  // stays predictable when several of them match.
+  assert.deepEqual(sortRules([rule({ name: 'first' }), rule({ name: 'second' })]).map((r) => r.name), ['first', 'second']);
+});
+
+test('an explicit priority reorders across tools, not just within one', () => {
+  const early = rule({ name: 'early', tool: 'write', verdict: 'allow', priority: 5 });
+  const late = rule({ name: 'late', tool: 'write', verdict: 'block', priority: 1 });
+  assert.equal(evaluateRules([late, early], 'write', {}).rule, 'early');
+});
+
 test('with no rules the decision is a plain allow and says nothing', () => {
   // No built-in dangerous-command list: a policy nobody can see is always wrong
   // for somebody.
@@ -125,6 +183,26 @@ test('rules are parsed from the JSON an operator saved', () => {
   assert.equal(rules[0].name, 'no-rm-rf');
   // A rule with no name still gets one, so the audit entry can cite it.
   assert.equal(rules[1].name, 'write:block');
+});
+
+test('a saved rule file may say ask, and may carry a priority', () => {
+  const rules = parseRules(JSON.stringify([
+    { name: 'confirm-rm', tool: 'bash', contains: 'rm -rf', verdict: 'ask', priority: 10 },
+    { name: 'bash-ok', tool: 'bash', verdict: 'allow' },
+  ]));
+  assert.equal(rules[0].verdict, 'ask');
+  assert.equal(rules[0].priority, 10);
+  // No priority key at all, rather than an explicit 0: the difference is that a
+  // typo cannot masquerade as a deliberate "same as everything else".
+  assert.equal('priority' in rules[1], false);
+  // And the pair now means what it says: ask about rm, allow the rest.
+  assert.equal(evaluateRules(rules, 'bash', { command: 'rm -rf /' }).verdict, 'ask');
+  assert.equal(evaluateRules(rules, 'bash', { command: 'ls' }).verdict, 'allow');
+});
+
+test('a priority that is not a number is dropped, not coerced', () => {
+  const [parsed] = parseRules(JSON.stringify([{ tool: 'bash', verdict: 'block', priority: 'high' }]));
+  assert.equal('priority' in parsed, false);
 });
 
 test('malformed rule input yields no rules rather than throwing', () => {

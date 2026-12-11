@@ -80,6 +80,7 @@ import { CONFIG_ROWS, evaluate } from '../config/table.js';
 import { planReviewOptions } from './plan_review_options.js';
 import { ForgeTool } from '../tools/forge.js';
 import { AuditLog, evaluateRules, parseRules, summarizeCall, type GuardRule } from './guard.js';
+import { judgeToolCall, resolveJudgeConfig, type JudgeConfig } from './judge.js';
 import { applyRoleBrief, childOptions, resolveRole, roleAllowsTool, roleForAgentType } from './roles.js';
 import { FactMemory } from './facts.js';
 import { PermissionLedger } from './permission.js';
@@ -229,6 +230,22 @@ export interface AgentSettings {
    * somebody. The default is empty, which means "ask as before".
    */
   guard_rules?: string;
+  /**
+   * The second opinion for tool calls no rule covers.
+   *
+   * Off by default: it spends a model call on calls the chain would otherwise
+   * let through unexamined, which is only worth paying for once the operator has
+   * decided the rules are not enough.
+   */
+  judge_enabled?: boolean;
+  /** Model for the judgement. Empty = the task's own. */
+  judge_model?: string;
+  /** The operator's policy. Empty = the built-in one. */
+  judge_prompt?: string;
+  /** Wall-clock budget for one judgement, in seconds. */
+  judge_timeout_seconds?: number;
+  /** What an unreachable or unparseable judge means: allow, ask or deny. */
+  judge_fail_action?: string;
   /** Rules injected before the first message (the LIBRARY stage). */
   library_enabled?: boolean;
   /** Let the agent rewrite its own experience without a user/reviewer instruction. */
@@ -342,6 +359,8 @@ export class Agent {
    */
   private audit = new AuditLog();
   private guardRules: GuardRule[] = [];
+  /** Resolved judge policy; re-resolved whenever one of its settings lands. */
+  private judgeConfig: JudgeConfig = resolveJudgeConfig({});
   /** Session UI directives (titles, toasts) — collected by core's inbox poll. */
   private directives = new SessionDirectives();
   private questions = new QuestionManager();
@@ -493,6 +512,14 @@ export class Agent {
       // missing part of the request or guessing at something it could check.
       plan_threshold: 70,
       guard_rules: '',
+      judge_enabled: false,
+      judge_model: '',
+      judge_prompt: '',
+      judge_timeout_seconds: 15,
+      // `ask`, not `allow`: the judge only runs where nobody would be prompted,
+      // so failing open would leave the one net with a hole in it. See
+      // `agent/judge.ts`.
+      judge_fail_action: 'ask',
       library_enabled: true,
       agent_self_write: false,
     };
@@ -567,6 +594,7 @@ export class Agent {
       if (this.settings.skills_dir) this.skills.loadDir(this.settings.skills_dir);
     }
     if (effects.has('guardRules')) this.guardRules = parseRules(this.settings.guard_rules);
+    if (effects.has('judge')) this.judgeConfig = resolveJudgeConfig(this.settings);
 
     this.applyToolToggles();
     void this.refreshPluginTools();
@@ -2161,6 +2189,10 @@ export class Agent {
     // the audit trail. `loop/authorize.ts` owns the order, which is the part
     // that matters: approval above the rules would turn a settled decision into
     // a prompt, and the audit above approval would record a refused call.
+    // The judge and the approver are asked the same question, so they get the
+    // same background. Computed once: two calls to `backgroundFromPrompt` would
+    // be two chances for them to disagree about what the user asked for.
+    const reviewBackground = backgroundFromPrompt(context.prompt, depth);
     const authorization = await authorizeToolCall({
       tool: toolCall.name,
       args,
@@ -2175,6 +2207,16 @@ export class Agent {
       // makes progressive disclosure safe rather than a guessing game.
       revealGroup: (name) => { const group = groupOf(name); if (group) this.loadGroup(context.taskId, group) },
       readOnlyComputerUse: (name, callArgs) => this.readOnlyComputerUse(name, callArgs),
+      judge: this.judgeConfig.enabled
+        ? (name, callArgs) => judgeToolCall({
+          tool: name,
+          args: callArgs,
+          cwd: context.cwd,
+          background: reviewBackground,
+          config: this.judgeConfig,
+          llm: (request) => this.toolLlm(request, context),
+        })
+        : undefined,
       approve: async (callArgs) => {
         try {
           // The approver gets the user's own request alongside the call. Only
@@ -2183,7 +2225,7 @@ export class Agent {
           // dialog can talk its way through it. See `task/review.ts`.
           await this.approvals.request(
             context.taskId, context.sessionId, toolCall.name, callArgs, context.cwd, context.signal,
-            backgroundFromPrompt(context.prompt, depth),
+            reviewBackground,
           );
         } catch (error: any) {
           // A refusal caused by the task being cancelled is a cancellation, not

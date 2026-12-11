@@ -11,24 +11,37 @@
 //      contract was a suggestion.
 //   3. **The operator's rules, before approval.** A rule is a decision already
 //      made; asking a human to re-answer a question they answered in settings
-//      wastes the prompt and invites the wrong answer.
+//      wastes the prompt and invites the wrong answer. All three answers are
+//      decisions: `block` refuses, `ask` keeps the prompt, and `allow` is the
+//      operator having already said yes, so it skips the prompt.
 //   4. **Plugins, before approval too.** A plugin that refuses should spare the
 //      user the prompt, and one that rewrites the arguments should get approval
 //      for what will *actually* run — which is why the rewritten args are what
 //      the caller continues with.
-//   5. **Approval, with four independent exemptions.** A tool is exempt for one
+//   5. **What will look at it.** Two unrelated reasons end in "no prompt": the
+//      tool cannot act on the world, or a person chose to stop being asked.
+//      Only the second is a risk, and the judge below exists for it.
+//   6. **The judge, where nobody is looking.** A model reads the call and can
+//      refuse it or send it to a person. It runs only when no rule spoke *and*
+//      a call that can act is about to run unexamined — which is the one gap
+//      the rules cannot cover, because rules are a list of what somebody
+//      thought of. It can tighten this chain and never loosen it: its `allow`
+//      does not skip an approval that was going to happen.
+//   7. **Approval, with four independent exemptions.** A tool is exempt for one
 //      reason only: it cannot act on the world. Name-based privilege is not
 //      privilege — an MCP server named "mail" is still an arbitrary server.
-//   6. **The audit entry, after the gate**, so it describes what will run —
+//   8. **The audit entry, after the gate**, so it describes what will run —
 //      including the fact that a human approved it — rather than what was asked
 //      for before anyone looked.
 //
 // The order is the contract. Moving approval above the rules turns a settled
 // decision into a prompt; moving the audit above approval records a call that
-// was refused.
+// was refused; and running the judge before the rules spends a model call to
+// ask what a saved rule already answered.
 
 import type { AuditEntry, GuardDecision, GuardRule } from '../guard.js';
 import { evaluateRules, platformBlock, summarizeCall } from '../guard.js';
+import type { JudgeVerdict } from '../judge.js';
 import { resolveRole, roleAllowsTool } from '../roles.js';
 
 /** Tools that cannot touch the world, so an approval prompt would be noise. */
@@ -75,6 +88,21 @@ export function readOnlyInvocation(tool: string, args: Record<string, any>): boo
   return rule.readOnly.includes(value);
 }
 
+/**
+ * How much of a judge's explanation the audit keeps.
+ *
+ * The audit answers "what happened and why", not "what did the model say". A
+ * 60-word comment per call would turn a bounded record into a transcript, so the
+ * reason is clipped to something an operator can scan. The full text still
+ * reaches the model, which is the reader that needs it.
+ */
+const AUDIT_REASON_LIMIT = 240;
+
+function auditReason(text: string): string {
+  const value = String(text || '').trim();
+  return value.length > AUDIT_REASON_LIMIT ? `${value.slice(0, AUDIT_REASON_LIMIT)}…` : value;
+}
+
 /** Everything the chain reads, passed explicitly so each rule is testable alone. */
 export interface AuthorizeDeps {
   tool: string;
@@ -104,6 +132,13 @@ export interface AuthorizeDeps {
   revealGroup(tool: string): void;
   /** A screenshot or window listing is a read even though `computeruse` can write. */
   readOnlyComputerUse(tool: string, args: Record<string, any>): boolean;
+  /**
+   * The second opinion, for calls no rule covered and no human will see.
+   *
+   * Absent means the judge is switched off, which is the default. It is handed
+   * the post-rewrite arguments because it must judge what will actually run.
+   */
+  judge?(tool: string, args: Record<string, any>): Promise<JudgeVerdict>;
   /** Asks the user. Rejects with the reason to report. */
   approve(args: Record<string, any>): Promise<void>;
 }
@@ -155,9 +190,63 @@ export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorizat
     if (verdict.args) args = verdict.args;
   }
 
-  // 5. Approval, with the four exemptions that are not name-based privilege.
-  if (!deps.fullAccessGranted() && !deps.autoApproved(tool) && !deps.readOnlyComputerUse(tool, args)
-    && !ALWAYS_SAFE_TOOLS.has(tool) && !readOnlyInvocation(tool, args)) {
+  // 5. Who, if anyone, is going to look at this call.
+  //
+  //    Two different reasons end in "no prompt", and they are not
+  //    interchangeable. `cannotAct` means the tool is incapable of touching the
+  //    world, so there is nothing to approve. The other two mean a person chose
+  //    to stop being asked — `always_allow_tools` for one tool, or full access
+  //    for the whole task — and that is the only place where a call that *can*
+  //    act reaches execution unexamined.
+  const cannotAct = deps.readOnlyComputerUse(tool, args)
+    || ALWAYS_SAFE_TOOLS.has(tool)
+    || readOnlyInvocation(tool, args);
+  const chosenSilence = deps.autoApproved(tool) || deps.fullAccessGranted();
+  const noPrompt = cannotAct || chosenSilence;
+  const ruleAllowed = decision.matched && decision.verdict === 'allow';
+  let mustAsk = decision.matched && decision.verdict === 'ask';
+
+  // 6. The judge. It runs only in the gap the rules cannot reach: no rule spoke,
+  //    and this call can act on the world while nobody is going to be asked.
+  //    Where a human is about to be prompted anyway, a model call would buy a
+  //    second opinion on a question already going to a better-informed one; and
+  //    where the tool cannot act, it would be judging nothing — at the price of
+  //    one model call per bookkeeping tool.
+  if (deps.judge && !decision.matched && chosenSilence && !cannotAct) {
+    const opinion = await deps.judge(tool, args);
+    if (opinion.action === 'deny') {
+      deps.audit.record({
+        at: Date.now(), tool, verdict: 'block',
+        reason: auditReason(opinion.reason),
+        summary: summarizeCall(tool, args),
+      });
+      return { allow: false, error: platformBlock(`${tool}: ${opinion.reason}`) };
+    }
+    if (opinion.action === 'ask') {
+      // Under full access there is no dialog to raise, so "do not decide this
+      // automatically" can only mean "do not run it". Saying so beats either
+      // silently running it or failing with a message about a prompt the user
+      // will never see.
+      if (deps.fullAccessGranted()) {
+        deps.audit.record({
+          at: Date.now(), tool, verdict: 'block',
+          reason: auditReason(opinion.reason),
+          summary: summarizeCall(tool, args),
+        });
+        return {
+          allow: false,
+          error: platformBlock(`${tool}: this call needs a person's decision, and this task runs without prompts (${opinion.reason})`),
+        };
+      }
+      mustAsk = true;
+    }
+    // `allow` continues the chain as it was. It is not permission to skip a
+    // prompt, because a model granting permission would be a model deciding the
+    // operator's policy.
+  }
+
+  // 7. Approval, unless something above already answered the question.
+  if (mustAsk || (!ruleAllowed && !noPrompt)) {
     try {
       await deps.approve(args);
     } catch (error: any) {
@@ -168,7 +257,7 @@ export async function authorizeToolCall(deps: AuthorizeDeps): Promise<Authorizat
     }
   }
 
-  // 6. The audit entry, after the gate: it describes what will run, including
+  // 8. The audit entry, after the gate: it describes what will run, including
   //    the fact that a human approved it.
   deps.audit.record({
     at: Date.now(), tool, verdict: 'allow',

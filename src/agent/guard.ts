@@ -19,11 +19,40 @@
 // it is always wrong for somebody. Rules come from settings; the defaults are
 // empty.
 //
+// A rule says allow, block, or ask. The third one exists because the first two
+// are not enough once anything is auto-approved: an operator who turned on
+// `always_allow_tools` for `bash` had no way to pull one pattern back in front
+// of themselves except by blocking it outright, which is a different and much
+// stronger statement than "ask me". Rules also carry a priority, because with
+// three actions a fixed order cannot express "ask here, even though that
+// broader rule would have blocked it".
+//
 // The audit log is bounded and in memory. It answers "what happened this
 // session", which is the question that gets asked; a durable, unbounded log is a
 // different feature with different costs, and pretending the two are the same is
 // how a log file grows without limit.
 
+/**
+ * What a rule says to do with a call.
+ *
+ * Three actions, not two, because "no" and "not without a person" are different
+ * answers and collapsing them loses the useful one. `block` is a decision the
+ * operator already made; `ask` is the operator saying "this one still needs me"
+ * — which is the only way to keep a prompt in front of a call that would
+ * otherwise be auto-approved. Without it an operator who turned on
+ * `always_allow_tools` for `bash` had no way to carve `rm -rf` back out except
+ * by blocking it outright.
+ */
+export type GuardAction = 'allow' | 'block' | 'ask';
+
+/**
+ * What actually happened to a call, for the audit log.
+ *
+ * Distinct from `GuardAction` on purpose: an `ask` rule ends in either an allow
+ * or a block, and the audit has to record the outcome rather than the question.
+ * Keeping the two types apart means a caller cannot write "ask" into a record
+ * that is supposed to answer "did this run".
+ */
 export type GuardVerdict = 'allow' | 'block';
 
 /**
@@ -90,14 +119,31 @@ export interface GuardRule {
   contains?: string;
   /** When set, the rule only applies to calls whose path ends with this. */
   pathEndsWith?: string;
-  verdict: GuardVerdict;
+  verdict: GuardAction;
   reason: string;
+  /**
+   * Higher wins. Default 0.
+   *
+   * Needed once there are three actions: without it the ordering between
+   * actions is fixed, so a broad `block` could never be softened to `ask` for
+   * one case, and a broad `allow` could never be tightened. At equal priority
+   * the tiebreak is block, then ask, then allow — which is the behaviour rule
+   * files had before priorities existed, so an untouched file behaves the same.
+   */
+  priority?: number;
 }
 
 export interface GuardDecision {
-  verdict: GuardVerdict;
+  verdict: GuardAction;
   reason: string;
   rule?: string;
+  /**
+   * True when a rule spoke. False is the default allow, and the difference
+   * matters downstream: the LLM judge is the fallback for calls no rule
+   * covered, so it must be able to tell "no rule matched" from "a rule said
+   * yes" — the second is an operator's explicit decision and is not re-opened.
+   */
+  matched: boolean;
 }
 
 /** How much of the argument text a summary may quote. */
@@ -213,34 +259,57 @@ export function ruleMatches(rule: GuardRule, tool: string, args: Record<string, 
 }
 
 /**
- * The first blocking rule that matches, or a default allow.
+ * How the three actions order when two rules share a priority.
  *
- * Blocking rules are checked before allowing ones so that a broad allow cannot
- * silently override a specific block — an operator who writes both meant the
- * block, and the other order would quietly do the opposite.
+ * `block` first is the rule files' pre-existing behaviour, kept as the
+ * tiebreak so adding priorities did not silently re-decide anybody's saved
+ * rules. The order is only the tiebreak: an explicit `priority` still
+ * overrules it, which is the point of having one.
+ */
+const ACTION_RANK: Record<GuardAction, number> = { block: 0, ask: 1, allow: 2 };
+
+/**
+ * Order rules for evaluation: priority descending, then block / ask / allow.
  *
- * Among blocking rules the FIRST that matches wins, which is why the reason
- * names it: a decision nobody can trace back to a rule is a decision that
- * cannot be fixed.
+ * `Array.prototype.sort` is stable in every engine this runs on, so rules that
+ * tie on both keys keep the operator's own order — which is what makes "the
+ * first matching block wins" predictable when several of them match.
+ */
+export function sortRules(rules: GuardRule[]): GuardRule[] {
+  return [...rules].sort((a, b) => {
+    const byPriority = (b.priority ?? 0) - (a.priority ?? 0);
+    if (byPriority !== 0) return byPriority;
+    return ACTION_RANK[a.verdict] - ACTION_RANK[b.verdict];
+  });
+}
+
+/**
+ * The first rule that matches, or a default allow.
+ *
+ * First match wins, after `sortRules`. That replaced a two-pass "all blocks,
+ * then all allows" loop, which could express only one precedence: blocking.
+ * With three actions and priorities the operator needs to be able to say
+ * "ask here, even though that broader rule would have blocked it", and a fixed
+ * pass order cannot represent that.
+ *
+ * The reported rule name is what makes a surprise traceable: a decision nobody
+ * can trace back to a rule is a decision that cannot be fixed.
  */
 export function evaluateRules(
   rules: GuardRule[],
   tool: string,
   args: Record<string, any> | undefined,
 ): GuardDecision {
-  for (const rule of rules) {
-    if (rule.verdict !== 'block') continue;
-    if (ruleMatches(rule, tool, args)) {
-      return { verdict: 'block', reason: rule.reason || `blocked by rule "${rule.name}"`, rule: rule.name };
-    }
+  for (const rule of sortRules(rules)) {
+    if (!ruleMatches(rule, tool, args)) continue;
+    const fallback = rule.verdict === 'block'
+      ? `blocked by rule "${rule.name}"`
+      : rule.verdict === 'ask'
+        ? `rule "${rule.name}" requires approval`
+        : `allowed by rule "${rule.name}"`;
+    return { verdict: rule.verdict, reason: rule.reason || fallback, rule: rule.name, matched: true };
   }
-  for (const rule of rules) {
-    if (rule.verdict !== 'allow') continue;
-    if (ruleMatches(rule, tool, args)) {
-      return { verdict: 'allow', reason: rule.reason || `allowed by rule "${rule.name}"`, rule: rule.name };
-    }
-  }
-  return { verdict: 'allow', reason: '' };
+  return { verdict: 'allow', reason: '', matched: false };
 }
 
 /** Parse the rules an operator saved as JSON, dropping anything malformed. */
@@ -258,7 +327,10 @@ export function parseRules(raw: string): GuardRule[] {
   for (const entry of parsed) {
     if (!entry || typeof entry !== 'object') continue;
     const value = entry as Record<string, unknown>;
-    const verdict = value.verdict === 'block' ? 'block' : value.verdict === 'allow' ? 'allow' : undefined;
+    const verdict = value.verdict === 'block' ? 'block'
+      : value.verdict === 'ask' ? 'ask'
+        : value.verdict === 'allow' ? 'allow'
+          : undefined;
     // A rule with no tool would apply to everything by accident; a rule with no
     // verdict does not say anything.
     if (!verdict) continue;
@@ -269,6 +341,10 @@ export function parseRules(raw: string): GuardRule[] {
       tool,
       ...(typeof value.contains === 'string' && value.contains ? { contains: value.contains } : {}),
       ...(typeof value.pathEndsWith === 'string' && value.pathEndsWith ? { pathEndsWith: value.pathEndsWith } : {}),
+      // A priority that is not a finite number is dropped rather than defaulted
+      // to 0 explicitly, so a typo cannot masquerade as a deliberate "same as
+      // everything else" — it just leaves the rule at the default.
+      ...(typeof value.priority === 'number' && Number.isFinite(value.priority) ? { priority: value.priority } : {}),
       verdict,
       reason: typeof value.reason === 'string' ? value.reason : '',
     });

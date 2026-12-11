@@ -30,6 +30,7 @@
 import type { AgentSettings } from '../agent/agent.js'
 import { parseSandboxMode } from '../sandbox/policy.js'
 import { resolveGateMode } from '../agent/gate.js'
+import { resolveJudgeAction } from '../agent/judge.js'
 
 /** Derives the stored value. Only ever called for a value `accept` already took. */
 export type Coerce = (value: unknown) => unknown
@@ -155,6 +156,20 @@ export const CONFIG_ROWS: readonly ConfigRow[] = [
   { id: 'gate_budget_seconds', accept: accept.numAtLeast(5), coerce: within(5, 900) },
   { id: 'gate_require_plan', accept: accept.bool },
   { id: 'guard_rules', accept: accept.text, side: 'guardRules' },
+  // The judge's five settings share one side effect: the config is resolved as
+  // a whole, so re-resolving on any of them is the only correct move — a
+  // half-applied policy would judge calls under a prompt that does not match
+  // the fail action stored beside it.
+  { id: 'judge_enabled', accept: accept.bool, side: 'judge' },
+  { id: 'judge_model', accept: accept.text, coerce: trimmed, side: 'judge' },
+  // Not trimmed: a policy prompt is prose, and its leading newline is the
+  // author's business. `resolveJudgeConfig` trims only to test for emptiness.
+  { id: 'judge_prompt', accept: accept.text, side: 'judge' },
+  { id: 'judge_timeout_seconds', accept: accept.numAtLeast(1), coerce: within(1, 300), side: 'judge' },
+  // Normalised at write time, like `sandbox_mode` and `gate_mode`: the field
+  // shows the value that will actually be used, so garbage from a poll cannot
+  // sit in the setting looking deliberate.
+  { id: 'judge_fail_action', accept: accept.any, coerce: (value) => resolveJudgeAction(value), side: 'judge' },
   // `round` rather than `floor`: a threshold is a score, and 69.6 is closer to
   // 70 than to 69. Everything else in this file floors.
   { id: 'plan_threshold', accept: accept.num, coerce: (value) => Math.max(0, Math.min(100, round(value))) },

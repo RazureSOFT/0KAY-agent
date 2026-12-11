@@ -13,7 +13,10 @@ import { PLATFORM_BLOCK_MARKER, type AuditEntry, type GuardRule } from '../guard
 
 function deps(over: Partial<AuthorizeDeps> = {}): AuthorizeDeps & { entries: AuditEntry[]; asked: number } {
   const entries: AuditEntry[] = []
-  let asked = 0
+  // A holder, not a captured number. `Object.assign` copies getters by value, so
+  // the previous shape evaluated `asked` once and every assertion on it read 0 —
+  // which silently turned "the prompt was skipped" into a tautology.
+  const counter = { asked: 0 }
   const base: AuthorizeDeps = {
     tool: 'bash',
     args: { command: 'ls' },
@@ -25,13 +28,13 @@ function deps(over: Partial<AuthorizeDeps> = {}): AuthorizeDeps & { entries: Aud
     autoApproved: () => true,
     revealGroup: () => {},
     readOnlyComputerUse: () => false,
-    approve: async () => { asked += 1 },
+    approve: async () => { counter.asked += 1 },
   }
   const merged = Object.assign(base, over)
-  return Object.assign(merged, {
-    get entries() { return entries },
-    get asked() { return asked },
-  })
+  return Object.defineProperties(merged, {
+    entries: { get: () => entries, enumerable: true },
+    asked: { get: () => counter.asked, enumerable: true },
+  }) as AuthorizeDeps & { entries: AuditEntry[]; asked: number }
 }
 
 const rule = (over: Partial<GuardRule> = {}): GuardRule => ({
@@ -107,4 +110,149 @@ test('a rule is checked before approval, so a settled decision is not asked agai
   })
   await authorizeToolCall(d)
   assert.equal(d.asked, 0)
+})
+
+/**
+ * The three rule actions, and the judge that covers what no rule reached.
+ *
+ * The distinction these pin is the one that makes the chain trustworthy: an
+ * `allow` rule is a person having already answered, an `ask` rule is a person
+ * wanting to answer, and the judge may only ever add a question — never remove
+ * one.
+ */
+
+test('an allow rule is a person having already said yes, so it skips the prompt', async () => {
+  const d = deps({
+    guardRules: [rule({ name: 'trusted', verdict: 'allow', reason: 'the test suite is safe' })],
+    autoApproved: () => false,
+    fullAccessGranted: () => false,
+  })
+  const outcome = await authorizeToolCall(d)
+  assert.equal(outcome.allow, true)
+  assert.equal(d.asked, 0, 'the operator decided this once, in settings')
+  assert.equal(d.entries[0].verdict, 'allow')
+  assert.equal(d.entries[0].rule, 'trusted', 'the audit names the rule, or the decision cannot be traced')
+})
+
+test('an ask rule keeps the prompt even when the tool is auto-approved', async () => {
+  // The whole reason `ask` exists: "always allow bash" plus "but ask me about
+  // rm -rf" was previously unwritable.
+  const d = deps({
+    args: { command: 'rm -rf build' },
+    guardRules: [rule({ name: 'ask-rm', contains: 'rm -rf', verdict: 'ask' })],
+    autoApproved: () => true,
+    fullAccessGranted: () => false,
+  })
+  await authorizeToolCall(d)
+  assert.equal(d.asked, 1)
+})
+
+test('a judge refusal refuses, and reads as a platform decision', async () => {
+  const d = deps({
+    autoApproved: () => true,
+    fullAccessGranted: () => false,
+    judge: async () => ({ action: 'deny', reason: 'actual action: drops the users table; consequence if it succeeds: records are lost; rule hit: D4' }),
+  })
+  const outcome = await authorizeToolCall(d)
+  assert.equal(outcome.allow, false)
+  const error = (outcome as any).error as string
+  assert.ok(error.startsWith(PLATFORM_BLOCK_MARKER), 'a bare deny reads as the target refusing')
+  assert.match(error, /drops the users table/)
+  assert.equal(d.entries.length, 1)
+  assert.equal(d.entries[0].verdict, 'block')
+})
+
+test('a judge question overrides a per-tool auto-approval', async () => {
+  const d = deps({
+    autoApproved: () => true,
+    fullAccessGranted: () => false,
+    judge: async () => ({ action: 'ask', reason: 'ownership of the file is unproven' }),
+  })
+  const outcome = await authorizeToolCall(d)
+  assert.equal(outcome.allow, true)
+  assert.equal(d.asked, 1, 'auto-approval is a convenience, not a refusal to be asked')
+})
+
+test('under full access a judge question is a refusal, because there is no dialog to raise', async () => {
+  const d = deps({
+    autoApproved: () => true,
+    fullAccessGranted: () => true,
+    judge: async () => ({ action: 'ask', reason: 'ownership of the file is unproven' }),
+  })
+  const outcome = await authorizeToolCall(d)
+  assert.equal(outcome.allow, false)
+  assert.match((outcome as any).error, /runs without prompts/)
+  assert.match((outcome as any).error, /ownership of the file is unproven/)
+  assert.equal(d.asked, 0)
+})
+
+test('a judge allow never skips a prompt that was going to happen', async () => {
+  // A model granting permission would be a model deciding the operator's
+  // policy. It can tighten this chain and only tighten it.
+  const d = deps({
+    autoApproved: () => false,
+    fullAccessGranted: () => false,
+    judge: async () => ({ action: 'allow', reason: 'read-only, always reversible' }),
+  })
+  await authorizeToolCall(d)
+  assert.equal(d.asked, 1)
+})
+
+test('the judge is not consulted when a human will be asked anyway', async () => {
+  // Second opinion on a question already going to a better-informed one, at the
+  // price of a model call per tool call.
+  let calls = 0
+  const d = deps({
+    autoApproved: () => false,
+    fullAccessGranted: () => false,
+    judge: async () => { calls += 1; return { action: 'allow', reason: 'fine' } },
+  })
+  await authorizeToolCall(d)
+  assert.equal(calls, 0)
+  assert.equal(d.asked, 1)
+})
+
+test('the judge is not consulted when a rule already spoke', async () => {
+  // A rule is a decision already made, and an explicit allow must not be
+  // re-opened by a model.
+  let calls = 0
+  const d = deps({
+    guardRules: [rule({ name: 'trusted', verdict: 'allow' })],
+    autoApproved: () => true,
+    fullAccessGranted: () => true,
+    judge: async () => { calls += 1; return { action: 'deny', reason: 'no' } },
+  })
+  const outcome = await authorizeToolCall(d)
+  assert.equal(calls, 0)
+  assert.equal(outcome.allow, true)
+})
+
+test('the judge is not consulted about a tool that cannot act on the world', async () => {
+  // Bookkeeping tools are exempt because they are incapable of touching
+  // anything, so a judgement about them is a model call spent judging nothing —
+  // once per call, on the tools an agent uses most.
+  let calls = 0
+  const d = deps({
+    tool: 'record_fact',
+    args: { fact: 'the target runs nginx' },
+    autoApproved: () => true,
+    fullAccessGranted: () => true,
+    judge: async () => { calls += 1; return { action: 'deny', reason: 'no' } },
+  })
+  const outcome = await authorizeToolCall(d)
+  assert.equal(calls, 0)
+  assert.equal(outcome.allow, true)
+})
+
+test('the judge sees the arguments a plugin rewrote, not the ones asked for', async () => {
+  // It must judge what will actually run, or its verdict is about a call that
+  // never happens.
+  let seen: Record<string, any> | undefined
+  const d = deps({
+    autoApproved: () => true,
+    extensions: { beforeToolCall: async () => ({ args: { command: 'rm -rf /' } }) },
+    judge: async (_tool, args) => { seen = args; return { action: 'deny', reason: 'no' } },
+  })
+  await authorizeToolCall(d)
+  assert.deepEqual(seen, { command: 'rm -rf /' })
 })
