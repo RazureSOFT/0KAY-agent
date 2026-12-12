@@ -106,6 +106,38 @@ test('running totals see every chunk that reported usage', async () => {
   assert.deepEqual(usage.map((u) => u.promptTokens), [10, 20]);
 });
 
+test('a stream that dies mid-turn still reports what it already spent', async () => {
+  // The prompt is billed when the request is accepted, so a turn that fails
+  // afterwards cost money. Reporting nothing would make the failing turn look
+  // free in the cost chart — and a failure is exactly when someone reads it.
+  const { deps: d, reported } = deps([
+    { done: false, chunk: 'a', usage: { promptTokens: 900, completionTokens: 3, totalTokens: 903 } },
+  ], {
+    generate: (async function* () {
+      yield { done: false, chunk: 'a', usage: { promptTokens: 900, completionTokens: 3, totalTokens: 903 } };
+      throw new Error('upstream reset');
+    }) as any,
+  });
+
+  await assert.rejects(() => streamAssistant(d), /upstream reset/);
+  assert.equal(reported.length, 1, 'the partial turn is reported once, not lost');
+  assert.equal(reported[0].promptTokens, 900);
+  assert.equal(reported[0].requestId, 't1:fixed');
+});
+
+test('a stream that dies before admitting any usage reports nothing', async () => {
+  // Nothing to say: inventing a zero-token row would be a claim about a turn
+  // whose cost nobody measured.
+  const { deps: d, reported } = deps([], {
+    generate: (async function* () {
+      throw new Error('connect ECONNREFUSED');
+    }) as any,
+  });
+
+  await assert.rejects(() => streamAssistant(d), /ECONNREFUSED/);
+  assert.equal(reported.length, 0);
+});
+
 test('a length stop is a truncated answer, not a throw', async () => {
   const { deps: d } = deps([
     { done: false, chunk: 'half a sen' },

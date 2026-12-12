@@ -72,34 +72,7 @@ export async function streamAssistant(deps: StreamStageDeps): Promise<StreamedTu
   /** The last non-zero usage the stream reported, carried to the done chunk. */
   let running: StreamUsage = { promptTokens: 0, cachedTokens: 0, completionTokens: 0 };
 
-  for await (const chunk of deps.generate(deps.request)) {
-    if (chunk.chunk) text += chunk.chunk;
-    if (chunk.thinkingContent) reasoning += chunk.thinkingContent;
-    if (chunk.usage) {
-      // A provider that reports zero prompt tokens is not reporting usage at
-      // all; treating that as a real count would reset the compaction budget.
-      const seen: StreamUsage = {
-        promptTokens: Number(chunk.usage.promptTokens) || 0,
-        cachedTokens: Number(chunk.usage.cachedTokens || 0),
-        completionTokens: Number(chunk.usage.completionTokens || 0),
-      };
-      if (seen.promptTokens > 0) {
-        running = seen;
-        deps.onUsage?.(running);
-      }
-    }
-    if (!chunk.done) continue;
-
-    // The turn's usage is complete at this point: the provider reports prompt
-    // and completion counts together with the final chunk. The merge below is
-    // deliberately not "trust the done chunk": an upstream that reports usage
-    // on an earlier chunk and omits it at the end would otherwise be recorded
-    // as a zero-token turn, which is a cost that never appears in any chart.
-    const usage: StreamUsage = {
-      promptTokens: running.promptTokens,
-      completionTokens: running.completionTokens || (chunk.usage ? Number(chunk.usage.completionTokens || 0) : 0),
-      cachedTokens: chunk.usage ? Number(chunk.usage.cachedTokens || running.cachedTokens) : running.cachedTokens,
-    };
+  const report = (usage: StreamUsage): void => {
     deps.reportUsage({
       ...usage,
       model: deps.model,
@@ -107,17 +80,60 @@ export async function streamAssistant(deps: StreamStageDeps): Promise<StreamedTu
       sessionId: deps.sessionId,
       requestId: `${deps.taskId || ''}:${deps.requestId()}`,
     });
+  };
 
-    finishReason = chunk.finishReason;
-    // A length stop is a truncated answer, not a failed one. Throwing here
-    // ended the task with the reasoning block frozen mid-sentence, which is
-    // what "思维链卡住" looks like from the outside.
-    if (finishReason === 'FINISH_REASON_ERROR' || finishReason === 'FINISH_REASON_CONTENT_FILTER') {
-      throw new Error(`Model generation stopped: ${finishReason}`);
+  try {
+    for await (const chunk of deps.generate(deps.request)) {
+      if (chunk.chunk) text += chunk.chunk;
+      if (chunk.thinkingContent) reasoning += chunk.thinkingContent;
+      if (chunk.usage) {
+        // A provider that reports zero prompt tokens is not reporting usage at
+        // all; treating that as a real count would reset the compaction budget.
+        const seen: StreamUsage = {
+          promptTokens: Number(chunk.usage.promptTokens) || 0,
+          cachedTokens: Number(chunk.usage.cachedTokens || 0),
+          completionTokens: Number(chunk.usage.completionTokens || 0),
+        };
+        if (seen.promptTokens > 0) {
+          running = seen;
+          deps.onUsage?.(running);
+        }
+      }
+      if (!chunk.done) continue;
+
+      // The turn's usage is complete at this point: the provider reports prompt
+      // and completion counts together with the final chunk. The merge below is
+      // deliberately not "trust the done chunk": an upstream that reports usage
+      // on an earlier chunk and omits it at the end would otherwise be recorded
+      // as a zero-token turn, which is a cost that never appears in any chart.
+      const usage: StreamUsage = {
+        promptTokens: running.promptTokens,
+        completionTokens: running.completionTokens || (chunk.usage ? Number(chunk.usage.completionTokens || 0) : 0),
+        cachedTokens: chunk.usage ? Number(chunk.usage.cachedTokens || running.cachedTokens) : running.cachedTokens,
+      };
+      report(usage);
+
+      finishReason = chunk.finishReason;
+      // A length stop is a truncated answer, not a failed one. Throwing here
+      // ended the task with the reasoning block frozen mid-sentence, which is
+      // what "思维链卡住" looks like from the outside.
+      if (finishReason === 'FINISH_REASON_ERROR' || finishReason === 'FINISH_REASON_CONTENT_FILTER') {
+        throw new Error(`Model generation stopped: ${finishReason}`);
+      }
+      if (chunk.text) settled = chunk.text;
+      toolCalls = chunk.toolCalls || [];
+      break;
     }
-    if (chunk.text) settled = chunk.text;
-    toolCalls = chunk.toolCalls || [];
-    break;
+  } catch (error) {
+    // A turn that died mid-stream still spent what the provider already billed:
+    // the prompt is charged when the request is accepted, and a partial
+    // completion when it was cut off. Reporting nothing leaves the failing turn
+    // looking free in the cost chart, which is the one reading that is
+    // certainly wrong — and it is the reading a user consults exactly when
+    // something went wrong. The last count the stream admitted to is what gets
+    // reported; if it never admitted one, there is nothing to report.
+    if (running.promptTokens > 0) report(running);
+    throw error;
   }
 
   return { text: settled || text, reasoning, toolCalls, finishReason };
