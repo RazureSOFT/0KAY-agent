@@ -659,6 +659,11 @@ export class ReconGraph {
       assetsByKind: byKind,
       goals: nodes.filter((node) => node.kind === 'goal').map((node) => ({ id: node.id, text: node.text, status: node.status })),
       runningIntents: intents.filter((node) => node.status === 'running').length,
+      // `openIntents` is a preview and this is the real count. Without it a
+      // truncated list and a finished frontier look identical: ten rows either
+      // way, and the reader concludes there is nothing left to do while work is
+      // still queued. The list is capped, the count is not.
+      openIntentsTotal: this.frontier().length,
       openIntents: this.frontier().slice(0, limit).map((node) => ({ id: node.id, text: node.text, assets: node.assetIds, priority: node.priority })),
       blockedIntents: intents.filter((node) => node.status === 'blocked' || node.status === 'exhausted').length,
       findings: nodes.filter((node) => node.kind === 'finding').length,

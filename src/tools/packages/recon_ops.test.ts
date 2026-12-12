@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ReconGraph } from '../../analysis/recon/graph.js'
 import { TraceStore } from '../../analysis/recon/traces.js'
-import { RecordFactTool, InsertAssetsTool, AddIntentTool, ProveGoalTool, GoalMetTool, SetConstraintsTool, GraphOverviewTool, SearchAllWorkerTracesTool, KillWorkTool, AddCompanyScopeTool, GetWorkerOutputTool, ListWorkerTracesTool } from './recon_ops.js'
+import { RecordFactTool, InsertAssetsTool, AddIntentTool, ProveGoalTool, GoalMetTool, SetConstraintsTool, GraphOverviewTool, SearchAllWorkerTracesTool, KillWorkTool, AddCompanyScopeTool, GetWorkerOutputTool, ListWorkerTracesTool, ListFactsTool, ListRemainingWorkTool } from './recon_ops.js'
 import { installEnricher } from './runtime.js'
 import { Enricher } from '../../analysis/runtime/enrich.js'
 import type { ToolContext } from '../types.js'
@@ -197,8 +197,7 @@ test('kill_work stops an open intent', async () => {
   const graph = new ReconGraph()
   const intent = graph.addNode({ kind: 'intent', text: 'runaway' })
   await new KillWorkTool().execute({ intent_id: intent.id }, contextWith(graph))
-  assert.equal(graph.node(intent.id)!.status, 'stopped')
-})
+  assert.equal(graph.node(intent.id)!.status, 'stopped')})
 
 test('without a run context the tools fail with a pointer to the fallback', async () => {
   const result = await new RecordFactTool().execute({ summary: 'x' }, { cwd: process.cwd(), taskId: 't', agentType: 'general' } as unknown as ToolContext)
@@ -260,4 +259,85 @@ test('list_worker_traces returns an index, or the steps of one intent', async ()
   const steps = await tool.execute({ intentId: intent.id, limit: 1 }, contextWith(graph, traces))
   assert.equal((steps.data as any).steps, 1)
   assert.equal((steps.data as any).entries[0].action, 'curl', 'the limit keeps the newest step')
+})
+
+// A capped list that does not say it is capped is the same answer as a finished
+// one. Both of these reads used to give that answer: `graph_overview` showed ten
+// open intents and no total, and `list_facts` reported the size of the page as
+// `total`, so "there are 20" and "you are seeing 20 of 500" were identical.
+
+test('graph_overview says how many open intents the preview withheld', async () => {
+  const graph = new ReconGraph()
+  for (let i = 0; i < 14; i += 1) graph.addNode({ kind: 'intent', text: `direction ${i}` })
+  const overview = await new GraphOverviewTool().execute({}, contextWith(graph))
+  const data = overview.data as any
+  assert.equal(data.openIntents.length, 10, 'the preview stays capped')
+  assert.equal(data.openIntentsTotal, 14, 'the count is not')
+})
+
+test('list_facts reports the real total, not the size of the page', async () => {
+  const graph = new ReconGraph()
+  for (let i = 0; i < 30; i += 1) graph.addNode({ kind: 'fact', text: `fact ${i}` })
+  const page = await new ListFactsTool().execute({ limit: 5 }, contextWith(graph))
+  assert.equal((page.data as any).facts.length, 5)
+  assert.equal((page.data as any).total, 30)
+  assert.equal((page.data as any).has_more, true)
+
+  const all = await new ListFactsTool().execute({ limit: 100 }, contextWith(graph))
+  assert.equal((all.data as any).total, 30)
+  assert.equal((all.data as any).has_more, false, 'a page that holds everything is not truncated')
+})
+
+test('list_remaining_work pages through every unfinished intent', async () => {
+  const graph = new ReconGraph()
+  const done = graph.addNode({ kind: 'intent', text: 'finished' })
+  graph.setStatus(done.id, 'done')
+  for (let i = 0; i < 7; i += 1) graph.addNode({ kind: 'intent', text: `work ${i}` })
+  const stopped = graph.addNode({ kind: 'intent', text: 'called off' })
+  graph.setStatus(stopped.id, 'stopped')
+
+  const tool = new ListRemainingWorkTool()
+  const seen: string[] = []
+  let after = ''
+  for (let guard = 0; guard < 10; guard += 1) {
+    const page = await tool.execute({ limit: 3, ...(after ? { after } : {}) }, contextWith(graph))
+    const data = page.data as any
+    assert.equal(data.total, 8, 'done is excluded; stopped is not')
+    for (const row of data.intents) seen.push(row.id)
+    if (!data.has_more) break
+    after = data.next_after
+  }
+  assert.equal(seen.length, 8, 'every unfinished intent is reachable')
+  assert.equal(new Set(seen).size, 8, 'and none is repeated across pages')
+  assert.ok(!seen.includes(done.id), 'a finished intent is not remaining work')
+  assert.ok(seen.includes(stopped.id), 'a stopped one still has to be judged')
+})
+
+test('list_remaining_work enumerates in creation order, not frontier order', async () => {
+  // The frontier sorts by priority so a planner can pick what to do next. Paging
+  // in that order means a priority change moves rows across a page boundary, and
+  // a row that moves backwards is never seen.
+  const graph = new ReconGraph()
+  const low = graph.addNode({ kind: 'intent', text: 'old and low', priority: 1 })
+  const high = graph.addNode({ kind: 'intent', text: 'new and urgent', priority: 10 })
+  const page = await new ListRemainingWorkTool().execute({}, contextWith(graph))
+  assert.deepEqual((page.data as any).intents.map((row: any) => row.id), [low.id, high.id])
+})
+
+test('a cursor whose row left the set restarts and says so', async () => {
+  const graph = new ReconGraph()
+  const first = graph.addNode({ kind: 'intent', text: 'a' })
+  graph.addNode({ kind: 'intent', text: 'b' })
+  const tool = new ListRemainingWorkTool()
+
+  const ok = await tool.execute({ after: first.id, limit: 5 }, contextWith(graph))
+  assert.equal((ok.data as any).cursor_lost, undefined)
+
+  // The cursor row finishes between pages. Continuing from a position that no
+  // longer exists would silently skip whatever now occupies it.
+  graph.setStatus(first.id, 'done')
+  const lost = await tool.execute({ after: first.id, limit: 5 }, contextWith(graph))
+  assert.equal((lost.data as any).cursor_lost, true)
+  assert.match((lost.data as any).note, /可能重复/)
+  assert.equal((lost.data as any).intents.length, 1, 'it re-lists from the top')
 })

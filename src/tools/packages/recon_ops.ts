@@ -500,13 +500,69 @@ export class ListFactsTool extends Tool {
     if (!reconRun) return failure('reconRun run context unavailable')
     const q = String(args.q || '').toLowerCase()
     const limit = Math.min(Number(args.limit) || 20, 100)
-    const rows = reconRun.graph.toJSON().nodes
+    const matched = reconRun.graph.toJSON().nodes
       .filter((node) => node.kind === 'fact' && node.status !== 'origin')
       .filter((node) => !q || node.text.toLowerCase().includes(q))
+    const rows = matched
       .slice(-limit)
       .reverse()
       .map((node: any) => ({ id: node.id, text: node.text, status: node.status }))
-    return success({ facts: rows, total: rows.length })
+    // `total` used to be `rows.length`, which is the size of the page: with 500
+    // facts and a limit of 20 it reported 20, so "there are only 20" and "you
+    // are seeing 20 of 500" were the same answer. A count that cannot say how
+    // much it withheld is worse than no count.
+    return success({ facts: rows, total: matched.length, has_more: matched.length > rows.length })
+  }
+}
+
+/** list_remaining_work — 分页枚举所有未完成意图，收官前逐页核查。 */
+export class ListRemainingWorkTool extends Tool {
+  get name(): string { return 'list_remaining_work'; }
+  get description(): string {
+    return '分页列出本任务所有未完成的意图（除 done 之外：open/running/paused/blocked/exhausted/stopped），' +
+      '按创建顺序排列，返回总数、has_more 和 next_after。' +
+      '收官前必须逐页核查：has_more=true 时把 next_after 作为下一次 after，直到 has_more=false。' +
+      '概览（graph_overview）里的 openIntents 只显示前 10 条，旧意图不会因为概览截断而消失；' +
+      '仍然必要的工作必须完成，只有重复或无关的工作才可以写进停止理由。'
+  }
+  get parameters(): Record<string, any> {
+    return {
+      type: 'object',
+      properties: {
+        after: { type: 'string', description: '上一页返回的 next_after；首页省略。' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '每页数量，默认 100。' },
+      },
+    }
+  }
+  async execute(args: Record<string, any>, context: ToolContext): Promise<ToolResult> {
+    const reconRun = run(context)
+    if (!reconRun) return failure('reconRun run context unavailable')
+    const after = String(args.after || '')
+    const limit = Math.min(Math.max(Number(args.limit) || 100, 1), 200)
+    // Creation order, not frontier order. The frontier is sorted by priority so
+    // a planner can pick what to do next; an enumeration sorted that way moves
+    // under the cursor whenever a priority changes, and a page boundary that
+    // moves silently drops rows. Two orders, two jobs.
+    const all = reconRun.graph.toJSON().nodes
+      .filter((node) => node.kind === 'intent' && node.status !== 'done')
+      .sort((a: any, b: any) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+
+    // A cursor row can leave the set between pages — it finished, or was folded
+    // into a digest. Restarting from the top is the only safe reading of an
+    // unknown cursor, and it can therefore repeat rows, so it says so.
+    const found = after ? all.findIndex((node: any) => node.id === after) : -1
+    const cursorLost = Boolean(after) && found < 0
+    const start = cursorLost || !after ? 0 : found + 1
+    const page = all.slice(start, start + limit)
+    return success({
+      intents: page.map((node: any) => ({
+        id: node.id, text: node.text, status: node.status, priority: node.priority, assets: node.assetIds,
+      })),
+      total: all.length,
+      has_more: start + page.length < all.length,
+      next_after: page.length ? page[page.length - 1].id : null,
+      ...(cursorLost ? { cursor_lost: true, note: 'after 不在未完成集合里（可能已完成或被折叠），已从第一页重新开始，可能重复。' } : {}),
+    })
   }
 }
 
@@ -800,4 +856,5 @@ export const RECON_OPS_TOOLS = [
   new AddIntentTool(), new ProveGoalTool(), new GoalMetTool(), new KillWorkTool(), new SteerWorkTool(),
   new RecordFactTool(), new ReportFindingTool(), new InsertAssetsTool(), new AddHintTool(), new SetGoalsTool(), new SetConstraintsTool(),
   new SearchAllWorkerTracesTool(), new GetWorkerTraceTool(), new GetWorkerOutputTool(), new ListWorkerTracesTool(),
+  new ListRemainingWorkTool(),
 ]
