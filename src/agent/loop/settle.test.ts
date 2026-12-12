@@ -112,6 +112,43 @@ test('a takeover is reported to the plugin as rejected, not success', async () =
   assert.deepEqual(d.ended, [{ taskId: 't1', status: 'rejected', completion: 40 }]);
 });
 
+test('a run that produced nothing is not closed as a success', async () => {
+  // The model stopped without answering and without calling a tool. The answer
+  // text is replaced by a note, so the row is the only place this can be seen —
+  // and a green row here is a lie the task list repeats.
+  const d = deps({ result: '', stop: 'no_answer', delivery: { toolCalls: 0, mutations: 0, refusals: { platform: 0, target: 0 } } });
+  const result = await settleTurn(d);
+  assert.match(result, /No answer text/, 'the note still replaces the blank turn');
+  assert.deepEqual(d.ended.map((e: any) => e.status), ['failed']);
+});
+
+test('a run that called tools and wrote nothing is still a success', async () => {
+  // It did something. The note tells the reader to look at the trace; failing
+  // the task would punish a legitimate tool-then-stop ending.
+  const d = deps({ result: '', stop: 'finished', delivery: { toolCalls: 3, mutations: 1, refusals: { platform: 0, target: 0 } } });
+  await settleTurn(d);
+  assert.deepEqual(d.ended.map((e: any) => e.status), ['success']);
+});
+
+test('a cancelled run is reported as cancelled, not success', async () => {
+  const d = deps({ stop: 'aborted', abortReason: 'task_cancelled' });
+  await settleTurn(d);
+  assert.deepEqual(d.ended.map((e: any) => e.status), ['cancelled']);
+});
+
+test('a loop that hit its own ceiling without an answer did not deliver', async () => {
+  // Ceiling and overflow are the loop's limits rather than the model's choice,
+  // and a turn that ends there with no answer has nothing to report.
+  const silent = deps({ result: '', stop: 'ceiling', delivery: { toolCalls: 4, mutations: 0, refusals: { platform: 0, target: 0 } } });
+  await settleTurn(silent);
+  assert.deepEqual(silent.ended.map((e: any) => e.status), ['failed']);
+
+  // With an answer it is a success: the model delivered despite the ceiling.
+  const answered = deps({ result: 'the answer', stop: 'ceiling' });
+  await settleTurn(answered);
+  assert.deepEqual(answered.ended.map((e: any) => e.status), ['success']);
+});
+
 test('a failing note writer does not fail the task', async () => {
   // A cwd that cannot be written to: notes are a log, not a deliverable.
   const d = deps({ cwd: '\0invalid-path' });

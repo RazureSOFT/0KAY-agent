@@ -79,14 +79,57 @@ export interface SettleTurnDeps {
   report(): { status: string; reasons: string[]; evidence: string[] };
   recordGateRow(row: Record<string, unknown>): Promise<void>;
   /** The plugin's taskEnd hook, if a plugin is loaded. */
-  taskEnd?(payload: { taskId: string; status: 'rejected' | 'success'; completion: number }): void;
+  taskEnd?(payload: { taskId: string; status: TaskCloseStatus; completion: number }): void;
   handoffs: Map<string, string>;
 }
+
+/**
+ * How the task is closed, from the four states the hook contract already names.
+ *
+ * The loop used to send `success` for everything that was not a takeover, so a
+ * cancelled run and a run that produced nothing both closed green. The row is
+ * what the task list, the completion statistics and any plugin reacting to the
+ * hook read — the explanation written into the answer text does not reach any
+ * of them.
+ */
+export type TaskCloseStatus = 'success' | 'rejected' | 'failed' | 'cancelled';
 
 /** Handoffs are capped so a long-lived process cannot grow one string per task. */
 const MAX_HANDOFFS = 100;
 
 const HANDOFF_INSTRUCTION = 'Extract the completed task handoff. Return JSON only: {"artifacts":[{"path":"","usage":""}],"outcome":"","limitations":""}. Use only explicit facts from the final result; never invent file paths or success. Keep under 1200 characters.';
+
+/**
+ * The status the task closes with.
+ *
+ * `success` used to be the default for everything that was not a takeover. Two
+ * silent failures therefore closed green:
+ *
+ *   - a run that was **cancelled** mid-flight, which is not the same event as a
+ *     run that finished, and the plugin receiving the hook cannot act on the
+ *     difference if both say success;
+ *   - a run that ended with **no answer and no tool call**. This is the one that
+ *     matters most: the model stopped without doing anything, the turn is empty,
+ *     and the row is green. Nothing downstream — the task list, the completion
+ *     rate, a plugin — can tell it apart from work.
+ *
+ * A run that made tool calls and wrote nothing is deliberately NOT in this
+ * group. It did something, and the empty-answer note already tells the reader to
+ * read the trace rather than assume otherwise. Failing it would punish the
+ * legitimate tool-then-stop ending.
+ *
+ * `ceiling` and `overflow` are the loop's own limits, not the model's choice: a
+ * turn that ends there without an answer did not deliver either.
+ */
+function closeStatus(deps: SettleTurnDeps, hadText: boolean): TaskCloseStatus {
+  if (deps.stop === 'aborted') return 'cancelled';
+  if (deps.humanTakeover) return 'rejected';
+  if (!hadText) {
+    if (deps.delivery.toolCalls === 0) return 'failed';
+    if (deps.stop === 'ceiling' || deps.stop === 'overflow') return 'failed';
+  }
+  return 'success';
+}
 
 /**
  * Run the closing steps and return the result the caller should hand back.
@@ -191,8 +234,12 @@ _(Answer truncated by the model's output limit in ${deps.truncatedTurns} place(s
     // Whatever happened, the plugin that opened this task gets to close it. A
     // hook that throws is logged by the host, never thrown at the caller: the
     // task's own result is already decided by now.
+    //
+    // `hadText`, not `result`: by here the empty string has been replaced by the
+    // note, and the note must not be read as an answer.
+    const status = closeStatus(deps, hadText);
     try {
-      deps.taskEnd({ taskId: deps.taskId, status: deps.humanTakeover ? 'rejected' : 'success', completion: deps.completionRate });
+      deps.taskEnd({ taskId: deps.taskId, status, completion: deps.completionRate });
     } catch { }
   }
 
