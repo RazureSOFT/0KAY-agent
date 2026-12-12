@@ -103,8 +103,17 @@ test('rule 3: a call with no result reports interrupted', () => {
   assert.equal(derived.messages.length, 2);
   assert.equal(derived.messages[1].role, 'tool');
   assert.equal(derived.messages[1].toolCallId, 'c1');
-  assert.deepEqual(JSON.parse(derived.messages[1].content as string), { success: false, error: 'interrupted' });
-  assert.equal(INTERRUPTED_RESULT, JSON.stringify({ success: false, error: 'interrupted' }));
+  const interrupted = JSON.parse(derived.messages[1].content as string);
+  assert.equal(interrupted.success, false);
+  assert.equal(interrupted.error, 'interrupted');
+  // The outcome is unknown, not failed. Saying "failed" is a claim nobody can
+  // make — the process ended mid-call — and the model reads it as "it did not
+  // run" and repeats something that may already have happened.
+  assert.equal(interrupted.outcome, 'unknown');
+  assert.match(interrupted.guidance, /may or may not have taken effect/);
+  assert.match(interrupted.guidance, /Check the current state before acting/);
+  assert.match(interrupted.guidance, /apply it twice/);
+  assert.equal(INTERRUPTED_RESULT, JSON.stringify(interrupted));
 });
 
 test('rule 3: a result whose call was folded away is kept, not dropped', () => {

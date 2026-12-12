@@ -143,8 +143,27 @@ export function deriveMessages(events: readonly SessionEvent[]): DerivedContext 
   return { system, hash, messages };
 }
 
-/** What an unpaired tool call projects to. */
-export const INTERRUPTED_RESULT = JSON.stringify({ success: false, error: 'interrupted' });
+/**
+ * What an unpaired tool call projects to.
+ *
+ * Not a failure report. The process ended while the call was running, so nobody
+ * observed an outcome — the guard records exactly that (`AuditOutcome` has an
+ * `unknown` that is deliberately not a synonym for `failed`), and the model has
+ * to be told the same thing, because the model is the one that acts next.
+ *
+ * A bare `error: interrupted` reads as "it did not run", and the model retries.
+ * For a read that is free. For a write, a command with side effects or a request
+ * that changes state it is a second execution of something that may have already
+ * happened, and the second one is the one that hurts. So the guidance names the
+ * order: establish the state first, then decide.
+ */
+export const INTERRUPTED_RESULT = JSON.stringify({
+  success: false,
+  error: 'interrupted',
+  outcome: 'unknown',
+  guidance:
+    'The run ended while this call was in flight, so its result was never recorded. It may or may not have taken effect. Check the current state before acting on it — does the file exist, was the commit made, is the row there — rather than assuming it did nothing. Repeating a read is free; repeating a write, a command with side effects, or a state-changing request without checking first can apply it twice.',
+});
 
 /**
  * The message list as it would be *after* a fold, without performing one.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { Agent } from '../agent.js';
@@ -122,11 +122,67 @@ test('a corrupt session logs a warning and runs anyway', async () => {
 
     process.env.OKAY_SESSION_LOG = '1';
     process.env.OKAY_SESSION_RESUME = '1';
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (message?: any) => { warnings.push(String(message)) };
     try {
       const agent = scriptedAgent([{ text: 'still works' }]);
       const live = captureContext(agent);
       await agent.executeTask('task-3', 'go', undefined, { permission_mode: 'full_access', session_id: 'resume-3' });
       assert.equal(live().log.log.messages().length, 1, 'the task ran from its own statement');
+      // The file had a line and none of it could be read. Resuming as a fresh
+      // session is the right outcome; doing it silently is not, because the
+      // reader cannot then tell this apart from a session that was never
+      // written at all.
+      assert.equal(warnings.length, 1, `expected one warning, got ${JSON.stringify(warnings)}`);
+      assert.match(warnings[0], /session resume-3: 1 recorded line\(s\) could not be read/);
+    } finally {
+      console.warn = original;
+      delete process.env.OKAY_SESSION_LOG;
+      delete process.env.OKAY_SESSION_RESUME;
+    }
+  });
+});
+
+test('a partially unreadable session warns but still resumes what survived', async () => {
+  // The dangerous case: most of the transcript is there, one line is gone. The
+  // resume proceeds — refusing would throw away the rest — but the gap is
+  // reported, because a model that silently lost a step redoes it, and redoing
+  // a step that changed something changes it twice.
+  await withDataDir(async () => {
+    process.env.OKAY_SESSION_LOG = '1';
+    try {
+      const sessionId = 'resume-4';
+      const first = scriptedAgent([
+        { calls: [{ id: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'echo hi' }) }] },
+        { text: 'first answer' },
+      ]);
+      const firstLive = captureContext(first);
+      await first.executeTask('task-1', 'the original task', undefined, { permission_mode: 'full_access', session_id: sessionId });
+      const recorded = firstLive().log.log.messages();
+      assert.ok(recorded.length >= 2);
+
+      const file = sessionPath(sessionId);
+      const body = await readFile(file, 'utf8');
+      await writeFile(file, `${body}{"type":"tool/result","at":1\n`, 'utf8');
+
+      process.env.OKAY_SESSION_RESUME = '1';
+      const warnings: string[] = [];
+      const original = console.warn;
+      console.warn = (message?: any) => { warnings.push(String(message)) };
+      try {
+        const second = scriptedAgent([{ text: 'second answer' }]);
+        const secondLive = captureContext(second);
+        await second.executeTask('task-2', 'the follow-up', undefined, { permission_mode: 'full_access', session_id: sessionId });
+
+        const resumed = secondLive().log.log.messages();
+        assert.deepEqual(resumed.slice(0, recorded.length), recorded, 'the readable part is still restored');
+        assert.equal(warnings.length, 1, `expected one warning, got ${JSON.stringify(warnings)}`);
+        assert.match(warnings[0], /1 recorded line\(s\) could not be read/);
+        assert.match(warnings[0], /shorter than the session that was written/);
+      } finally {
+        console.warn = original;
+      }
     } finally {
       delete process.env.OKAY_SESSION_LOG;
       delete process.env.OKAY_SESSION_RESUME;

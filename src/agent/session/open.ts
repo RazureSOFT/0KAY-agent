@@ -55,6 +55,19 @@ export async function openSession(deps: SessionOpenDeps): Promise<ShadowLog> {
 
   try {
     const replayed = await replaySession(key)
+    // The reader counts unreadable lines so a resume can tell "a short session"
+    // from "half the transcript was dropped" — and then nothing read the count.
+    // A resume that quietly loses context is the failure this log exists to make
+    // visible: the model redoes work it already did, and the side effects of that
+    // work happen twice.
+    //
+    // A warning rather than a refusal, for the same reason the catch below does
+    // not refuse: the common case is one truncated final line from a crash, and
+    // refusing to start over it costs more than it saves. The count is reported
+    // so a human can tell which case they are in.
+    if (replayed.skipped > 0) {
+      warn(`[Agent] session ${key}: ${replayed.skipped} recorded line(s) could not be read and were dropped; the resumed context is shorter than the session that was written.`);
+    }
     if (!replayed.events.length) return log
     // The statement recorded above was written before the log knew about the
     // file. Start over from the recorded events and re-record the statement, so
